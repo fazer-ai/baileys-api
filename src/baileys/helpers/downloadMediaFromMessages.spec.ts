@@ -1,5 +1,12 @@
 import { beforeEach, describe, expect, it, type mock } from "bun:test";
+import { unlink } from "node:fs/promises";
+import path from "node:path";
 import { downloadContentFromMessage } from "@whiskeysockets/baileys";
+import { file } from "bun";
+import { instanceId } from "@/cluster/identity";
+import { mediaClaimKey, mediaOwnerKey } from "@/cluster/keys";
+import { asyncSleep } from "@/helpers/asyncSleep";
+import redis from "@/lib/redis";
 import { downloadMediaFromMessages } from "./downloadMediaFromMessages";
 import { preprocessAudio } from "./preprocessAudio";
 
@@ -11,6 +18,7 @@ const mockPreprocessAudio = preprocessAudio as ReturnType<typeof mock>;
 describe("downloadMediaFromMessages", () => {
   beforeEach(() => {
     mockDownloadContent.mockClear();
+    (asyncSleep as ReturnType<typeof mock>).mockClear();
     if (typeof mockPreprocessAudio.mockClear === "function") {
       mockPreprocessAudio.mockClear();
     }
@@ -377,5 +385,228 @@ describe("downloadMediaFromMessages", () => {
 
     await downloadMediaFromMessages(messages);
     expect(downloadContentFromMessage).toHaveBeenCalledTimes(5);
+  });
+
+  describe("one download per message id across connections", () => {
+    const stringData = (redis as any).__stringData as Map<string, string>;
+    const expirations = (redis as any).__expirations as Map<
+      string,
+      { type: string; value: number }
+    >;
+    const mediaPath = (id: string) => path.resolve(process.cwd(), "media", id);
+    const groupImage = (id: string) =>
+      [
+        {
+          key: { id },
+          message: { imageMessage: { url: `https://example.com/${id}` } },
+        },
+      ] as any;
+
+    it("downloads once when two connections receive the same message at the same time", async () => {
+      await unlink(mediaPath("DEDUPE1")).catch(() => {});
+
+      const [first, second] = await Promise.all([
+        downloadMediaFromMessages(groupImage("DEDUPE1"), {
+          includeMedia: true,
+        }),
+        downloadMediaFromMessages(groupImage("DEDUPE1"), {
+          includeMedia: true,
+        }),
+      ]);
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      // The second connection of this process shares the first one's
+      // download instead of polling Redis for it.
+      expect(asyncSleep).not.toHaveBeenCalled();
+      expect(first?.DEDUPE1).toBeDefined();
+      expect(second?.DEDUPE1).toBe(first?.DEDUPE1);
+      expect(await file(mediaPath("DEDUPE1")).exists()).toBe(true);
+    });
+
+    it("skips the download when this instance already stored the file", async () => {
+      await file(mediaPath("DEDUPE2")).write("stored-bytes");
+      stringData.set(mediaOwnerKey("DEDUPE2"), instanceId);
+
+      const result = await downloadMediaFromMessages(groupImage("DEDUPE2"), {
+        includeMedia: true,
+      });
+
+      expect(downloadContentFromMessage).not.toHaveBeenCalled();
+      expect(result?.DEDUPE2).toBe(
+        Buffer.from("stored-bytes").toString("base64"),
+      );
+    });
+
+    it("downloads again when the owner key points here but the file is gone", async () => {
+      await unlink(mediaPath("DEDUPE3")).catch(() => {});
+      stringData.set(mediaOwnerKey("DEDUPE3"), instanceId);
+
+      await downloadMediaFromMessages(groupImage("DEDUPE3"));
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves the download to the instance that holds the file and keeps it out of extra", async () => {
+      stringData.set(mediaOwnerKey("DEDUPE4"), "other-instance");
+
+      const result = await downloadMediaFromMessages(groupImage("DEDUPE4"), {
+        includeMedia: true,
+      });
+
+      expect(downloadContentFromMessage).not.toHaveBeenCalled();
+      expect(result).toBeNull();
+    });
+
+    it("waits for the instance holding the claim and does not download", async () => {
+      stringData.set(mediaClaimKey("DEDUPE5"), "other-instance#x#1");
+      const realGet = (redis.get as any).getMockImplementation();
+      let reads = 0;
+      (redis.get as any).mockImplementation(async (key: string) => {
+        if (key === mediaOwnerKey("DEDUPE5")) {
+          reads += 1;
+          if (reads === 3) {
+            stringData.set(mediaOwnerKey("DEDUPE5"), "other-instance");
+          }
+        }
+        return realGet(key);
+      });
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE5"));
+      } finally {
+        (redis.get as any).mockImplementation(realGet);
+      }
+
+      expect(downloadContentFromMessage).not.toHaveBeenCalled();
+      expect(reads).toBeGreaterThanOrEqual(3);
+    });
+
+    it("takes over when the claim holder gives up without storing the file", async () => {
+      await unlink(mediaPath("DEDUPE6")).catch(() => {});
+      stringData.set(mediaClaimKey("DEDUPE6"), "other-instance#x#1");
+      const realGet = (redis.get as any).getMockImplementation();
+      let reads = 0;
+      (redis.get as any).mockImplementation(async (key: string) => {
+        if (key === mediaOwnerKey("DEDUPE6")) {
+          reads += 1;
+          if (reads === 2) {
+            stringData.delete(mediaClaimKey("DEDUPE6"));
+          }
+        }
+        return realGet(key);
+      });
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE6"));
+      } finally {
+        (redis.get as any).mockImplementation(realGet);
+      }
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      expect(stringData.get(mediaOwnerKey("DEDUPE6"))).toBe(instanceId);
+    });
+
+    it("claims with a TTL and releases the claim when the download fails", async () => {
+      mockDownloadContent.mockRejectedValueOnce(new Error("cdn down"));
+      const setCalls: string[] = [];
+      const realSet = (redis.set as any).getMockImplementation();
+      (redis.set as any).mockImplementation(
+        async (key: string, value: string, options?: any) => {
+          if (key === mediaClaimKey("DEDUPE7")) {
+            setCalls.push(key);
+          }
+          return realSet(key, value, options);
+        },
+      );
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE7"));
+      } finally {
+        (redis.set as any).mockImplementation(realSet);
+      }
+
+      expect(setCalls).toHaveLength(1);
+      expect(stringData.has(mediaClaimKey("DEDUPE7"))).toBe(false);
+    });
+
+    it("writes the claim with an expiry so a dead holder cannot block the file", async () => {
+      await unlink(mediaPath("DEDUPE8")).catch(() => {});
+      let claimExpiry: unknown;
+      const realSet = (redis.set as any).getMockImplementation();
+      (redis.set as any).mockImplementation(
+        async (key: string, value: string, options?: any) => {
+          const result = await realSet(key, value, options);
+          if (key === mediaClaimKey("DEDUPE8")) {
+            claimExpiry = expirations.get(key);
+          }
+          return result;
+        },
+      );
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE8"));
+      } finally {
+        (redis.set as any).mockImplementation(realSet);
+      }
+
+      expect(claimExpiry).toEqual({ type: "EX", value: expect.any(Number) });
+      expect((claimExpiry as { value: number }).value).toBeGreaterThan(0);
+    });
+
+    it("downloads the file itself when the claim holder never stores it", async () => {
+      await unlink(mediaPath("DEDUPE10")).catch(() => {});
+      stringData.set(mediaClaimKey("DEDUPE10"), "other-instance#x#1");
+
+      await downloadMediaFromMessages(groupImage("DEDUPE10"));
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      expect(stringData.get(mediaOwnerKey("DEDUPE10"))).toBe(instanceId);
+      // The claim it waited on is still the other holder's.
+      expect(stringData.get(mediaClaimKey("DEDUPE10"))).toBe(
+        "other-instance#x#1",
+      );
+    });
+
+    it("does not release a claim another connection took after this one expired", async () => {
+      await unlink(mediaPath("DEDUPE11")).catch(() => {});
+      mockDownloadContent.mockImplementationOnce(async () => {
+        // The claim outlived its TTL mid-download and another connection
+        // took it over.
+        stringData.set(mediaClaimKey("DEDUPE11"), "other-instance#x#2");
+        async function* generate() {
+          yield Buffer.from("late");
+        }
+        return generate();
+      });
+
+      await downloadMediaFromMessages(groupImage("DEDUPE11"));
+
+      expect(stringData.get(mediaClaimKey("DEDUPE11"))).toBe(
+        "other-instance#x#2",
+      );
+    });
+
+    it("rewrites the audio mimetype on the connection that did not download", async () => {
+      await file(mediaPath("DEDUPE9")).write("ogg");
+      stringData.set(mediaOwnerKey("DEDUPE9"), instanceId);
+      const messages = [
+        {
+          key: { id: "DEDUPE9" },
+          message: {
+            audioMessage: {
+              url: "https://example.com/a",
+              mimetype: "audio/mp4",
+            },
+          },
+        },
+      ] as any;
+
+      await downloadMediaFromMessages(messages);
+
+      expect(downloadContentFromMessage).not.toHaveBeenCalled();
+      expect(messages[0].message.audioMessage.mimetype).toBe(
+        "audio/ogg; codecs=opus",
+      );
+    });
   });
 });

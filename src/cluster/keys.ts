@@ -24,3 +24,9 @@ export const clusterKeys = {
 
 export const mediaOwnerKey = (messageId: string) =>
   `@baileys-api:media-owner:${messageId}`;
+
+// Held while one connection downloads a message's media, so the other
+// connections that received the same message (every member of a group gets
+// the same key.id) wait for that file instead of downloading it again.
+export const mediaClaimKey = (messageId: string) =>
+  `@baileys-api:media-claim:${messageId}`;
