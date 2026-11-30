@@ -30,3 +30,9 @@ export const mediaOwnerKey = (messageId: string) =>
 // the same key.id) wait for that file instead of downloading it again.
 export const mediaClaimKey = (messageId: string) =>
   `@baileys-api:media-claim:${messageId}`;
+
+// The fileSha256 of the media stored under a message id. The id alone does not
+// identify the bytes (the send endpoint accepts a caller-chosen messageId), so a
+// stored file is only reused for a message whose media has the same hash.
+export const mediaFingerprintKey = (messageId: string) =>
+  `@baileys-api:media-fingerprint:${messageId}`;
