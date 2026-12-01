@@ -42,12 +42,6 @@ const CLAIM_MAX_POLLS = 180;
 // before going its own way; the claim's lifetime bounds it for the same
 // reason.
 const SHARED_DOWNLOAD_TIMEOUT_MS = CLAIM_TTL_SECONDS * 1000;
-// A file on another worker is reused only this soon after it was stored, and
-// only while that worker is the same run of the process that stored it. The
-// members of a group receive a message within seconds of each other; past
-// that, nothing here can ask the owner whether the file is still there, so
-// the message is downloaded again.
-const REMOTE_REUSE_MAX_AGE_MS = 10 * 60 * 1000;
 
 const RELEASE_CLAIM_SCRIPT = `-- media-claim release-if-ours
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -55,6 +49,23 @@ if redis.call("GET", KEYS[1]) == ARGV[1] then
   return 1
 end
 return 0`;
+
+// Renews the retention of a stored file's keys only while they still describe
+// that file: KEYS=[owner, record], ARGV=[this instance, the record as read,
+// ttl seconds or "0" to persist]. Answers 0 when the route was replaced or
+// expired in between, which the caller treats as a miss.
+const RENEW_RECORD_SCRIPT = `-- media-record-renew
+if redis.call("GET", KEYS[1]) ~= ARGV[1] or redis.call("GET", KEYS[2]) ~= ARGV[2] then
+  return 0
+end
+if ARGV[3] == "0" then
+  redis.call("PERSIST", KEYS[1])
+  redis.call("PERSIST", KEYS[2])
+else
+  redis.call("EXPIRE", KEYS[1], ARGV[3])
+  redis.call("EXPIRE", KEYS[2], ARGV[3])
+end
+return 1`;
 
 // KEYS[1]=claim, ARGV[1]=the holder observed for the whole wait, ARGV[2]=our
 // token, ARGV[3]=ttl. Only one waiter can replace a given holder.
@@ -297,9 +308,10 @@ async function resolveMedia(request: MediaRequest): Promise<StoredMedia> {
   );
   let holder: string | null = null;
   let polls = 0;
+  const startedWaitingAt = Date.now();
 
   for (;;) {
-    const stored = await findStoredMedia(request);
+    const stored = await findStoredMedia(request, startedWaitingAt);
     if (stored) {
       return stored;
     }
@@ -313,7 +325,7 @@ async function resolveMedia(request: MediaRequest): Promise<StoredMedia> {
     if (claim.kind === "won") {
       // The holder this call was waiting on may have stored the file and
       // released the claim between the check above and the claim.
-      const storedMeanwhile = await findStoredMedia(request);
+      const storedMeanwhile = await findStoredMedia(request, startedWaitingAt);
       if (storedMeanwhile) {
         await releaseClaim(claimKey, claim.token);
         return storedMeanwhile;
@@ -349,8 +361,18 @@ async function resolveMedia(request: MediaRequest): Promise<StoredMedia> {
 // answers null, which downloads it again: a duplicate download costs time, a
 // webhook pointing at the wrong bytes or at a file nobody can serve loses the
 // media.
+//
+// A file on another worker is reused only when this call watched it being
+// stored: the record was written after this call started waiting, by the run
+// of the owner's process that is alive now. Nothing here can ask the owner
+// whether a file it stored earlier is still on its disk (a different sweep
+// setting, a replaced volume, a failed publication that unlinked it), so an
+// earlier record is never trusted for another worker's copy. The members of a
+// group receive a message within seconds of each other, which is the case
+// this exists for.
 async function findStoredMedia(
   request: MediaRequest,
+  startedWaitingAt: number,
 ): Promise<StoredMedia | null> {
   const { messageId } = request;
   try {
@@ -385,17 +407,18 @@ async function findStoredMedia(
       if (sha256(buffer).toString("hex") !== record.storedSha256) {
         return null;
       }
-      await renewRetention(request);
+      if (!(await renewRetention(request, rawRecord))) {
+        return null;
+      }
       return { local: true, verified: true, buffer };
     }
 
     // Only a worker behind the proxy can hand out a file stored on another
-    // instance, and only while that instance is alive and stored it moments
-    // ago.
+    // instance.
     if (request.needsLocalCopy || config.cluster.role !== "worker") {
       return null;
     }
-    if (Date.now() - record.storedAt > remoteReuseMaxAgeMs()) {
+    if (record.storedAt < startedWaitingAt) {
       return null;
     }
     const ownerInfo = await getInstance(owner);
@@ -413,33 +436,23 @@ async function findStoredMedia(
   }
 }
 
-// Within the reuse window, but never past half the sweep's age limit: a
-// deployment that sweeps every few minutes must not reuse a file the sweep
-// may already have taken.
-function remoteReuseMaxAgeMs(): number {
-  if (!config.media.cleanupEnabled) {
-    return REMOTE_REUSE_MAX_AGE_MS;
-  }
-  return Math.min(
-    REMOTE_REUSE_MAX_AGE_MS,
-    (config.media.maxAgeHours * 3600 * 1000) / 2,
-  );
-}
-
 // A reused file is a new webhook pointing at it, so it gets the retention a
 // fresh download would have: the sweep reads the file's mtime, the proxy the
-// owner key's TTL.
-async function renewRetention(request: MediaRequest) {
+// owner key's TTL. Answers false when the keys no longer describe this file.
+async function renewRetention(
+  request: MediaRequest,
+  rawRecord: string,
+): Promise<boolean> {
+  const renewed = await redis.eval(RENEW_RECORD_SCRIPT, {
+    keys: [mediaOwnerKey(request.messageId), mediaRecordKey(request.messageId)],
+    arguments: [instanceId, rawRecord, String(ownerKeyTtlSeconds() ?? 0)],
+  });
+  if (renewed !== 1) {
+    return false;
+  }
   const now = new Date();
   await utimes(request.filePath, now, now);
-  const ttl = ownerKeyTtlSeconds();
-  if (ttl !== null) {
-    await redis
-      .multi()
-      .expire(mediaOwnerKey(request.messageId), ttl)
-      .expire(mediaRecordKey(request.messageId), ttl)
-      .exec();
-  }
+  return true;
 }
 
 // The owner key's lifetime. With cleanup enabled the TTL covers the disk
@@ -451,9 +464,9 @@ function ownerKeyTtlSeconds(): number | null {
   if (!config.media.cleanupEnabled) {
     return null;
   }
-  return (
-    config.media.maxAgeHours * 3600 +
-    Math.ceil(config.media.cleanupIntervalMs / 1000)
+  // Redis takes whole seconds; maxAgeHours can be fractional.
+  return Math.ceil(
+    config.media.maxAgeHours * 3600 + config.media.cleanupIntervalMs / 1000,
   );
 }
 
@@ -538,15 +551,16 @@ async function downloadAndStore(
     // The download is decrypted with the message's key and never checked
     // against its fileSha256, so a record is only published, and the bytes
     // only shared, when they really have the hash they will be matched by.
-    const plaintextDigest = sha256(fileBuffer);
+    // Media that cannot be shared is never hashed: a large video blocks the
+    // event loop for the whole pass.
+    const plaintextDigest =
+      request.fingerprint === null ? null : sha256(fileBuffer);
     const verified =
-      request.fingerprint !== null &&
+      plaintextDigest !== null &&
       plaintextDigest.toString("base64") === request.fileSha256;
 
-    let storedDigest = plaintextDigest;
     if (mediaType === "audio") {
       fileBuffer = await preprocessAudio(fileBuffer, "ogg-low");
-      storedDigest = sha256(fileBuffer);
     }
 
     await file(filePath).write(fileBuffer);
@@ -562,7 +576,9 @@ async function downloadAndStore(
         : { expiration: { type: "EX" as const, value: ttl } };
     try {
       const transaction = redis.multi();
-      if (verified && request.fingerprint) {
+      if (verified && request.fingerprint && plaintextDigest) {
+        const storedDigest =
+          mediaType === "audio" ? sha256(fileBuffer) : plaintextDigest;
         const record: MediaRecord = {
           owner: instanceId,
           ownerStartedAt: startedAt,

@@ -212,6 +212,28 @@ const mockRedis = {
         return 0;
       }
 
+      // media-record-renew: KEYS=[owner, record], ARGV=[owner, record, ttl].
+      // Renews (or persists, ttl "0") both keys only while they still hold
+      // the values the caller read.
+      if (script.includes("media-record-renew")) {
+        const [ownerKey, recordKey] = keys;
+        const [owner, record, ttl] = args;
+        if (
+          stringData.get(ownerKey) !== owner ||
+          stringData.get(recordKey) !== record
+        ) {
+          return 0;
+        }
+        for (const key of [ownerKey, recordKey]) {
+          if (ttl === "0") {
+            expirations.delete(key);
+          } else {
+            expirations.set(key, { type: "EX", value: Number(ttl) });
+          }
+        }
+        return 1;
+      }
+
       // release-if-ours (compare-and-delete): KEYS=[key], ARGV=[ourMarker].
       if (script.includes("release-if-ours")) {
         const [key] = keys;

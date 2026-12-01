@@ -727,37 +727,71 @@ describe("downloadMediaFromMessages", () => {
     });
 
     describe("a file stored on another instance", () => {
-      it("is reused by a worker while that instance is alive and stored it recently", async () => {
-        storedOn("DEDUPE11", "other-instance");
+      // The other worker holds the claim and publishes its record while this
+      // connection waits, on the `nth` read of the owner key.
+      const publishedWhileWaiting = (
+        id: string,
+        owner = "other-instance",
+        nth = 2,
+      ) => {
+        stringData.set(claimOf(id), `${owner}#x#1`);
+        let reads = 0;
+        return (key: string) => {
+          if (key === mediaOwnerKey(id)) {
+            reads += 1;
+            if (reads === nth) {
+              storedOn(id, owner);
+            }
+          }
+        };
+      };
+
+      it("is reused by a worker that watched the live owner publish it", async () => {
         liveInstance("other-instance");
 
-        await asWorker(() => downloadMediaFromMessages(groupImage("DEDUPE11")));
+        await asWorker(() =>
+          withGetSpy(publishedWhileWaiting("DEDUPE11"), () =>
+            downloadMediaFromMessages(groupImage("DEDUPE11")),
+          ),
+        );
 
         expect(downloadContentFromMessage).not.toHaveBeenCalled();
       });
 
-      it("is downloaded again when that instance is gone", async () => {
-        storedOn("DEDUPE12", "dead-instance");
+      it("is downloaded again when it was stored before this connection started waiting", async () => {
+        storedOn("DEDUPE13", "other-instance", { storedAt: Date.now() - 1 });
+        liveInstance("other-instance");
 
-        await asWorker(() => downloadMediaFromMessages(groupImage("DEDUPE12")));
+        await asWorker(() => downloadMediaFromMessages(groupImage("DEDUPE13")));
+
+        expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      });
+
+      it("is downloaded again when that instance is gone", async () => {
+        await asWorker(() =>
+          withGetSpy(publishedWhileWaiting("DEDUPE12", "dead-instance"), () =>
+            downloadMediaFromMessages(groupImage("DEDUPE12")),
+          ),
+        );
 
         expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
         expect(stringData.get(mediaOwnerKey("DEDUPE12"))).toBe(instanceId);
       });
 
       it("is downloaded here by an inline caller that joined a lookup ending on that copy", async () => {
-        storedOn("DEDUPE36", "other-instance");
         liveInstance("other-instance");
 
         let inline: Record<string, string> | null = null;
-        await asWorker(async () => {
-          [, inline] = await Promise.all([
-            downloadMediaFromMessages(groupImage("DEDUPE36")),
-            downloadMediaFromMessages(groupImage("DEDUPE36"), {
-              includeMedia: true,
-            }),
-          ]);
-        });
+        await asWorker(() =>
+          withGetSpy(publishedWhileWaiting("DEDUPE36"), async () => {
+            [, inline] = await Promise.all([
+              downloadMediaFromMessages(groupImage("DEDUPE36")),
+              downloadMediaFromMessages(groupImage("DEDUPE36"), {
+                includeMedia: true,
+              }),
+            ]);
+          }),
+        );
 
         expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
         expect((inline as Record<string, string> | null)?.DEDUPE36).toBe(
@@ -766,71 +800,95 @@ describe("downloadMediaFromMessages", () => {
       });
 
       it("is downloaded again when that instance restarted since it stored the file", async () => {
-        storedOn("DEDUPE34", "other-instance");
         liveInstance("other-instance", OTHER_STARTED_AT + 1);
 
-        await asWorker(() => downloadMediaFromMessages(groupImage("DEDUPE34")));
-
-        expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
-      });
-
-      it("is downloaded again when the sweep's age limit is shorter than the reuse window", async () => {
-        storedOn("DEDUPE35", "other-instance", {
-          storedAt: Date.now() - 5_000,
-        });
-        liveInstance("other-instance");
-        const media = { ...config.media };
-        config.media.cleanupEnabled = true;
-        // Files older than 7.2s are swept.
-        config.media.maxAgeHours = 0.002;
-
-        try {
-          await asWorker(() =>
-            downloadMediaFromMessages(groupImage("DEDUPE35")),
-          );
-        } finally {
-          Object.assign(config.media, media);
-        }
-
-        expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
-      });
-
-      it("is downloaded again once it was stored too long ago to vouch for", async () => {
-        storedOn("DEDUPE13", "other-instance", {
-          storedAt: Date.now() - 11 * 60 * 1000,
-        });
-        liveInstance("other-instance");
-
-        await asWorker(() => downloadMediaFromMessages(groupImage("DEDUPE13")));
+        await asWorker(() =>
+          withGetSpy(publishedWhileWaiting("DEDUPE34"), () =>
+            downloadMediaFromMessages(groupImage("DEDUPE34")),
+          ),
+        );
 
         expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
       });
 
       it("is downloaded again in standalone mode, which has no proxy to reach it", async () => {
-        storedOn("DEDUPE14", "other-instance");
         liveInstance("other-instance");
 
-        await downloadMediaFromMessages(groupImage("DEDUPE14"));
+        await withGetSpy(publishedWhileWaiting("DEDUPE14"), () =>
+          downloadMediaFromMessages(groupImage("DEDUPE14")),
+        );
 
         expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
       });
 
       it("is downloaded here when the caller wants the bytes inline", async () => {
-        storedOn("DEDUPE15", "other-instance");
         liveInstance("other-instance");
 
         let result: Record<string, string> | null = null;
-        await asWorker(async () => {
-          result = await downloadMediaFromMessages(groupImage("DEDUPE15"), {
-            includeMedia: true,
-          });
-        });
+        await asWorker(() =>
+          withGetSpy(publishedWhileWaiting("DEDUPE15"), async () => {
+            result = await downloadMediaFromMessages(groupImage("DEDUPE15"), {
+              includeMedia: true,
+            });
+          }),
+        );
 
         expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
         expect((result as Record<string, string> | null)?.DEDUPE15).toBe(
           DOWNLOADED.toString("base64"),
         );
       });
+    });
+
+    it("treats a local file whose route changed before the renewal as a miss", async () => {
+      await storedHere("DEDUPE37");
+      const realEval = (redis.eval as any).getMockImplementation();
+      (redis.eval as any).mockImplementation(
+        async (script: string, opts: any) => {
+          if (script.includes("media-record-renew")) {
+            // Another worker replaced the route between the read and here.
+            stringData.set(mediaOwnerKey("DEDUPE37"), "other-instance");
+          }
+          return realEval(script, opts);
+        },
+      );
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE37"));
+      } finally {
+        (redis.eval as any).mockImplementation(realEval);
+      }
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("persists the keys of a reused file when cleanup is disabled", async () => {
+      await storedHere("DEDUPE38");
+      expirations.set(mediaOwnerKey("DEDUPE38"), { type: "EX", value: 60 });
+      expirations.set(mediaRecordKey("DEDUPE38"), { type: "EX", value: 60 });
+
+      await downloadMediaFromMessages(groupImage("DEDUPE38"));
+
+      expect(downloadContentFromMessage).not.toHaveBeenCalled();
+      expect(expirations.has(mediaOwnerKey("DEDUPE38"))).toBe(false);
+      expect(expirations.has(mediaRecordKey("DEDUPE38"))).toBe(false);
+    });
+
+    it("writes the keys with a whole-second TTL when the age limit is fractional", async () => {
+      const media = { ...config.media };
+      config.media.cleanupEnabled = true;
+      config.media.maxAgeHours = 0.002;
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE39"));
+      } finally {
+        Object.assign(config.media, media);
+      }
+
+      const ttl = expirations.get(mediaOwnerKey("DEDUPE39"))?.value as number;
+      expect(Number.isInteger(ttl)).toBe(true);
+      expect(ttl).toBe(Math.ceil(7.2 + media.cleanupIntervalMs / 1000));
+      expect(expirations.get(mediaRecordKey("DEDUPE39"))?.value).toBe(ttl);
     });
 
     it("does not wait on another worker's claim when it needs a local copy anyway", async () => {
