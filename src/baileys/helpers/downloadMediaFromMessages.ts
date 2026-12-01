@@ -31,29 +31,34 @@ const CONCURRENCY = 3;
 // inside it.
 const SHARED_DOWNLOAD_TIMEOUT_MS = 120_000;
 
-// Renews the retention of a stored file's keys only while they still describe
-// that file: KEYS=[owner, record], ARGV=[this instance, the record as read,
-// ttl seconds or "0" to persist]. Answers 0 when another worker replaced the
-// route or it expired in between, which the caller treats as a miss.
+// How long the record lookup may take before it counts as a miss. A Redis
+// that is reconnecting would otherwise hold the download behind it while the
+// message's media URL ages.
+const RECORD_LOOKUP_TIMEOUT_MS = 2_000;
+
+// Points the route at this instance again and renews the record, only while
+// the record still describes the file this call verified: KEYS=[owner,
+// record], ARGV=[this instance, the record as read, ttl seconds or "0" to
+// persist]. Answers 0 when the record changed or expired in between, which
+// the caller treats as a miss.
 const RENEW_RECORD_SCRIPT = `-- media-record-renew
-if redis.call("GET", KEYS[1]) ~= ARGV[1] or redis.call("GET", KEYS[2]) ~= ARGV[2] then
+if redis.call("GET", KEYS[2]) ~= ARGV[2] then
   return 0
 end
 if ARGV[3] == "0" then
-  redis.call("PERSIST", KEYS[1])
+  redis.call("SET", KEYS[1], ARGV[1])
   redis.call("PERSIST", KEYS[2])
 else
-  redis.call("EXPIRE", KEYS[1], ARGV[3])
+  redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[3])
   redis.call("EXPIRE", KEYS[2], ARGV[3])
 end
 return 1`;
 
-// What this instance stored under a message id. Only the instance that wrote
-// it reads it back, and only after hashing the file on its own disk: a copy
-// on another worker is never reused, since nothing here can confirm with that
-// worker that the file is still there.
+// What this instance stored under a message id, under a key of its own. Only
+// the instance that wrote it reads it back, and only after hashing the file
+// on its own disk: a copy on another worker is never reused, since nothing
+// here can confirm with that worker that the file is still there.
 type MediaRecord = {
-  owner: string;
   fingerprint: string;
   mediaType: MediaType;
   storedSha256: string;
@@ -179,8 +184,20 @@ function mediaIdentity(mediaMessage: MediaMessage): {
   return { fileSha256, fingerprint: `${fileSha256}.${mediaKeyDigest}` };
 }
 
-function sha256(buffer: Buffer): Buffer {
-  return createHash("sha256").update(buffer).digest();
+// Hashes in slices and yields to the event loop between them, so a large
+// video or document does not stall the sockets, HTTP requests and other
+// connections' webhooks for the whole pass.
+const HASH_SLICE_BYTES = 1024 * 1024;
+
+async function sha256(chunks: Iterable<Uint8Array>): Promise<Buffer> {
+  const hash = createHash("sha256");
+  for (const chunk of chunks) {
+    for (let offset = 0; offset < chunk.length; offset += HASH_SLICE_BYTES) {
+      hash.update(chunk.subarray(offset, offset + HASH_SLICE_BYTES));
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+  return hash.digest();
 }
 
 async function storeMediaOnce(request: MediaRequest): Promise<StoredMedia> {
@@ -210,9 +227,11 @@ async function storeMediaOnce(request: MediaRequest): Promise<StoredMedia> {
       if (attempt > 0) {
         return downloadAndStore(request);
       }
-    } catch (error) {
+    } catch {
+      // Past the shared attempts this caller still tries its own media
+      // metadata: its URL may work where the others' did not.
       if (attempt > 0) {
-        throw error;
+        return downloadAndStore(request);
       }
     }
   }
@@ -264,20 +283,18 @@ async function findStoredMedia(
   request: MediaRequest,
 ): Promise<StoredMedia | null> {
   const { messageId } = request;
+  if (!redis.isReady) {
+    return null;
+  }
   try {
-    // One read of both keys: the proxy routes by the owner key, so the
-    // record is only trusted while it names the same owner.
-    const [owner, rawRecord] = (await redis
-      .multi()
-      .get(mediaOwnerKey(messageId))
-      .get(mediaRecordKey(messageId))
-      .exec()) as unknown as [string | null, string | null];
-    if (owner !== instanceId || !rawRecord) {
+    const rawRecord = await redis
+      .withAbortSignal(AbortSignal.timeout(RECORD_LOOKUP_TIMEOUT_MS))
+      .get(mediaRecordKey(instanceId, messageId));
+    if (!rawRecord) {
       return null;
     }
     const record = JSON.parse(rawRecord) as MediaRecord;
     if (
-      record.owner !== owner ||
       record.fingerprint !== request.fingerprint ||
       record.mediaType !== request.mediaType
     ) {
@@ -292,7 +309,7 @@ async function findStoredMedia(
       return null;
     }
     const buffer = Buffer.from(await stored.arrayBuffer());
-    if (sha256(buffer).toString("hex") !== record.storedSha256) {
+    if ((await sha256([buffer])).toString("hex") !== record.storedSha256) {
       return null;
     }
     if (!(await renewRetention(request, rawRecord))) {
@@ -309,15 +326,20 @@ async function findStoredMedia(
   }
 }
 
-// A reused file is a new webhook pointing at it, so it gets the retention a
-// fresh download would have: the sweep reads the file's mtime, the proxy the
-// owner key's TTL. Answers false when the keys no longer describe this file.
+// A reused file is a new webhook pointing at it, so it gets what a fresh
+// download would have: the route (another worker that stored its own copy
+// since may have taken it), and the retention the sweep reads from the file's
+// mtime and the proxy from the owner key's TTL. Answers false when the record
+// no longer describes this file.
 async function renewRetention(
   request: MediaRequest,
   rawRecord: string,
 ): Promise<boolean> {
   const renewed = await redis.eval(RENEW_RECORD_SCRIPT, {
-    keys: [mediaOwnerKey(request.messageId), mediaRecordKey(request.messageId)],
+    keys: [
+      mediaOwnerKey(request.messageId),
+      mediaRecordKey(instanceId, request.messageId),
+    ],
     arguments: [instanceId, rawRecord, String(ownerKeyTtlSeconds() ?? 0)],
   });
   if (renewed !== 1) {
@@ -346,15 +368,18 @@ function ownerKeyTtlSeconds(): number | null {
 async function downloadAndStore(request: MediaRequest): Promise<StoredMedia> {
   const { messageId, filePath, mediaMessage, mediaType } = request;
   const stream = await downloadContentFromMessage(mediaMessage, mediaType);
-  let fileBuffer = await streamToBuffer(stream);
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+  }
+  let fileBuffer: Buffer = Buffer.concat(chunks);
 
   // The download is decrypted with the message's key and never checked
   // against its fileSha256, so a record is only published, and the bytes
   // only shared, when they really have the hash they will be matched by.
-  // Media that cannot be shared is never hashed: a large video blocks the
-  // event loop for the whole pass.
+  // Media that cannot be shared is never hashed.
   const plaintextDigest =
-    request.fingerprint === null ? null : sha256(fileBuffer);
+    request.fingerprint === null ? null : await sha256(chunks);
   const verified =
     plaintextDigest !== null &&
     plaintextDigest.toString("base64") === request.fileSha256;
@@ -377,20 +402,19 @@ async function downloadAndStore(request: MediaRequest): Promise<StoredMedia> {
     const transaction = redis.multi();
     if (verified && request.fingerprint && plaintextDigest) {
       const storedDigest =
-        mediaType === "audio" ? sha256(fileBuffer) : plaintextDigest;
+        mediaType === "audio" ? await sha256([fileBuffer]) : plaintextDigest;
       const record: MediaRecord = {
-        owner: instanceId,
         fingerprint: request.fingerprint,
         mediaType,
         storedSha256: storedDigest.toString("hex"),
       };
       transaction.set(
-        mediaRecordKey(messageId),
+        mediaRecordKey(instanceId, messageId),
         JSON.stringify(record),
         expiration,
       );
     } else {
-      transaction.del(mediaRecordKey(messageId));
+      transaction.del(mediaRecordKey(instanceId, messageId));
     }
     transaction.set(mediaOwnerKey(messageId), instanceId, expiration);
     await transaction.exec();
@@ -494,12 +518,4 @@ function extractHeaderMediaMessage(message: proto.IMessage): {
   }
 
   return null;
-}
-
-async function streamToBuffer(stream: AsyncIterable<Buffer>): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
 }

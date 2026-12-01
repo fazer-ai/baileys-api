@@ -25,11 +25,12 @@ export const clusterKeys = {
 export const mediaOwnerKey = (messageId: string) =>
   `@baileys-api:media-owner:${messageId}`;
 
-// What is stored under a message id's media file, as one JSON record written
-// in the same transaction as the owner key: the owner, the identity and type
-// of the media it came from and the sha256 of the stored bytes. The id alone
+// What an instance stored under a message id's media file on its own disk,
+// as one JSON record written in the same transaction as the owner key: the
+// identity and type of the media it came from and the sha256 of the stored
+// bytes. Per instance, since every worker keeps its own copy. The id alone
 // does not identify the bytes (the send endpoint accepts a caller-chosen
 // messageId), so a stored file is only reused for a message whose media
 // matches the record, and only while the file still matches it.
-export const mediaRecordKey = (messageId: string) =>
-  `@baileys-api:media-record:${messageId}`;
+export const mediaRecordKey = (instanceId: string, messageId: string) =>
+  `@baileys-api:media-record:${instanceId}:${messageId}`;

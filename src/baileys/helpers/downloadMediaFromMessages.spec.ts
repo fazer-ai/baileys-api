@@ -1,6 +1,15 @@
-import { beforeEach, describe, expect, it, type mock } from "bun:test";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type mock,
+} from "bun:test";
 import { createHash } from "node:crypto";
-import { stat, unlink, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, unlink, utimes } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { downloadContentFromMessage } from "@whiskeysockets/baileys";
 import { file } from "bun";
@@ -388,6 +397,20 @@ describe("downloadMediaFromMessages", () => {
   });
 
   describe("one download per message id across the connections of a process", () => {
+    // These specs write files under fixed ids: keep them out of the
+    // checkout's own media/ directory.
+    const realCwd = process.cwd();
+    let tempDir = "";
+    beforeAll(async () => {
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "media-dedupe-"));
+      await mkdir(path.join(tempDir, "media"));
+      process.chdir(tempDir);
+    });
+    afterAll(async () => {
+      process.chdir(realCwd);
+      await rm(tempDir, { recursive: true, force: true });
+    });
+
     const stringData = (redis as any).__stringData as Map<string, string>;
     const expirations = (redis as any).__expirations as Map<
       string,
@@ -430,14 +453,12 @@ describe("downloadMediaFromMessages", () => {
         storedSha256: string;
         mediaType: string;
         fingerprint: string;
-        owner: string;
       }> = {},
     ) => {
       stringData.set(mediaOwnerKey(id), owner);
       stringData.set(
-        mediaRecordKey(id),
+        mediaRecordKey(owner, id),
         JSON.stringify({
-          owner,
           fingerprint: FINGERPRINT,
           mediaType: "image",
           storedSha256: hexOf(DOWNLOADED),
@@ -556,8 +577,9 @@ describe("downloadMediaFromMessages", () => {
 
       expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
       expect(
-        JSON.parse(stringData.get(mediaRecordKey("DEDUPE4")) as string)
-          .fingerprint,
+        JSON.parse(
+          stringData.get(mediaRecordKey(instanceId, "DEDUPE4")) as string,
+        ).fingerprint,
       ).toBe(FINGERPRINT);
     });
 
@@ -596,13 +618,14 @@ describe("downloadMediaFromMessages", () => {
       expect(result?.DEDUPE7).toBe(DOWNLOADED.toString("base64"));
     });
 
-    it("does not trust a record that names another owner than the owner key", async () => {
+    it("reuses its own file after another worker took the route, and takes the route back", async () => {
       await storedHere("DEDUPE8");
       stringData.set(mediaOwnerKey("DEDUPE8"), "other-instance");
 
       await downloadMediaFromMessages(groupImage("DEDUPE8"));
 
-      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      expect(downloadContentFromMessage).not.toHaveBeenCalled();
+      expect(stringData.get(mediaOwnerKey("DEDUPE8"))).toBe(instanceId);
     });
 
     it("never reuses a file stored by another worker", async () => {
@@ -656,7 +679,9 @@ describe("downloadMediaFromMessages", () => {
       ]);
 
       expect(downloadContentFromMessage).toHaveBeenCalledTimes(2);
-      expect(stringData.has(mediaRecordKey("DEDUPE10"))).toBe(false);
+      expect(stringData.has(mediaRecordKey(instanceId, "DEDUPE10"))).toBe(
+        false,
+      );
     });
 
     it("publishes no record for bytes that do not have the message's hash", async () => {
@@ -664,7 +689,7 @@ describe("downloadMediaFromMessages", () => {
 
       expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
       expect(stringData.get(mediaOwnerKey("DEDUPE9"))).toBe(instanceId);
-      expect(stringData.has(mediaRecordKey("DEDUPE9"))).toBe(false);
+      expect(stringData.has(mediaRecordKey(instanceId, "DEDUPE9"))).toBe(false);
     });
 
     it("does not pass bytes that fail the hash check on to waiting connections", async () => {
@@ -737,18 +762,19 @@ describe("downloadMediaFromMessages", () => {
         0,
       );
       expect(
-        expirations.get(mediaRecordKey("DEDUPE33"))?.value,
+        expirations.get(mediaRecordKey(instanceId, "DEDUPE33"))?.value,
       ).toBeGreaterThan(0);
     });
 
-    it("treats a local file whose route changed before the renewal as a miss", async () => {
+    it("treats a local file whose record changed before the renewal as a miss", async () => {
       await storedHere("DEDUPE37");
       const realEval = (redis.eval as any).getMockImplementation();
       (redis.eval as any).mockImplementation(
         async (script: string, opts: any) => {
           if (script.includes("media-record-renew")) {
-            // Another worker took the route between the read and here.
-            stringData.set(mediaOwnerKey("DEDUPE37"), "other-instance");
+            // Another message under the same id was stored here between
+            // the read and the renewal.
+            storedOn("DEDUPE37", instanceId, { storedSha256: hexOf("newer") });
           }
           return realEval(script, opts);
         },
@@ -763,16 +789,57 @@ describe("downloadMediaFromMessages", () => {
       expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
     });
 
+    it("lets the last waiter try its own media after the shared attempts fail", async () => {
+      mockDownloadContent
+        .mockRejectedValueOnce(new Error("first url expired"))
+        .mockRejectedValueOnce(new Error("second url expired"));
+
+      const results = await Promise.all([
+        downloadMediaFromMessages(groupImage("DEDUPE45"), {
+          includeMedia: true,
+        }),
+        downloadMediaFromMessages(groupImage("DEDUPE45"), {
+          includeMedia: true,
+        }),
+        downloadMediaFromMessages(groupImage("DEDUPE45"), {
+          includeMedia: true,
+        }),
+      ]);
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(3);
+      expect(results[2]?.DEDUPE45).toBe(DOWNLOADED.toString("base64"));
+    });
+
+    it("skips the stored-file lookup while Redis is not ready", async () => {
+      await storedHere("DEDUPE46");
+      const getCalls = (redis.get as any).mock.calls.length;
+      (redis as any).isReady = false;
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE46"));
+      } finally {
+        (redis as any).isReady = true;
+      }
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      expect((redis.get as any).mock.calls.length).toBe(getCalls);
+    });
+
     it("persists the keys of a reused file when cleanup is disabled", async () => {
       await storedHere("DEDUPE38");
       expirations.set(mediaOwnerKey("DEDUPE38"), { type: "EX", value: 60 });
-      expirations.set(mediaRecordKey("DEDUPE38"), { type: "EX", value: 60 });
+      expirations.set(mediaRecordKey(instanceId, "DEDUPE38"), {
+        type: "EX",
+        value: 60,
+      });
 
       await downloadMediaFromMessages(groupImage("DEDUPE38"));
 
       expect(downloadContentFromMessage).not.toHaveBeenCalled();
       expect(expirations.has(mediaOwnerKey("DEDUPE38"))).toBe(false);
-      expect(expirations.has(mediaRecordKey("DEDUPE38"))).toBe(false);
+      expect(expirations.has(mediaRecordKey(instanceId, "DEDUPE38"))).toBe(
+        false,
+      );
     });
 
     it("writes the keys with a whole-second TTL when the age limit is fractional", async () => {
@@ -789,14 +856,16 @@ describe("downloadMediaFromMessages", () => {
       const ttl = expirations.get(mediaOwnerKey("DEDUPE39"))?.value as number;
       expect(Number.isInteger(ttl)).toBe(true);
       expect(ttl).toBe(Math.ceil(7.2 + media.cleanupIntervalMs / 1000));
-      expect(expirations.get(mediaRecordKey("DEDUPE39"))?.value).toBe(ttl);
+      expect(
+        expirations.get(mediaRecordKey(instanceId, "DEDUPE39"))?.value,
+      ).toBe(ttl);
     });
 
     it("rewrites the audio mimetype on the connection that did not download", async () => {
       await file(mediaPath("DEDUPE27")).write("ogg");
       stringData.set(mediaOwnerKey("DEDUPE27"), instanceId);
       stringData.set(
-        mediaRecordKey("DEDUPE27"),
+        mediaRecordKey(instanceId, "DEDUPE27"),
         JSON.stringify({
           owner: instanceId,
           fingerprint: FINGERPRINT,

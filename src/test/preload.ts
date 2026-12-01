@@ -213,17 +213,15 @@ const mockRedis = {
       }
 
       // media-record-renew: KEYS=[owner, record], ARGV=[owner, record, ttl].
-      // Renews (or persists, ttl "0") both keys only while they still hold
-      // the values the caller read.
+      // Only while the record still holds the value the caller read: points
+      // the owner key at ARGV[1] and renews (or persists, ttl "0") both keys.
       if (script.includes("media-record-renew")) {
         const [ownerKey, recordKey] = keys;
         const [owner, record, ttl] = args;
-        if (
-          stringData.get(ownerKey) !== owner ||
-          stringData.get(recordKey) !== record
-        ) {
+        if (stringData.get(recordKey) !== record) {
           return 0;
         }
+        stringData.set(ownerKey, owner);
         for (const key of [ownerKey, recordKey]) {
           if (ttl === "0") {
             expirations.delete(key);
