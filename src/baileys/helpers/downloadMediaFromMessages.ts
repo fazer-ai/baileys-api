@@ -10,11 +10,9 @@ import {
 } from "@whiskeysockets/baileys";
 import { file } from "bun";
 import { preprocessAudio } from "@/baileys/helpers/preprocessAudio";
-import { incarnationId, instanceId } from "@/cluster/identity";
-import { getInstance, startedAt } from "@/cluster/instanceRegistry";
-import { mediaClaimKey, mediaOwnerKey, mediaRecordKey } from "@/cluster/keys";
+import { instanceId } from "@/cluster/identity";
+import { mediaOwnerKey, mediaRecordKey } from "@/cluster/keys";
 import config from "@/config";
-import { asyncSleep } from "@/helpers/asyncSleep";
 import { errorToString } from "@/helpers/errorToString";
 import logger from "@/lib/logger";
 import redis from "@/lib/redis";
@@ -27,33 +25,16 @@ type MediaMessage =
 
 const CONCURRENCY = 3;
 
-// How long a claim on a message's media lives. It has to outlast the slowest
-// download it guards (a large video from the WhatsApp CDN, then ffmpeg for
-// audio), and it is what frees the file for another connection when the
-// holder dies mid-download.
-const CLAIM_TTL_SECONDS = 120;
-// How a connection that lost the claim waits for the holder's file: polling
-// the record every CLAIM_POLL_INTERVAL_MS. A holder that keeps the claim for
-// CLAIM_MAX_POLLS polls (90s) loses it to one of the waiters, elected by a
-// compare-and-set, instead of every waiter downloading at once.
-const CLAIM_POLL_INTERVAL_MS = 500;
-const CLAIM_MAX_POLLS = 180;
-// A connection of this process waits this long on another one's download
-// before going its own way; the claim's lifetime bounds it for the same
-// reason.
-const SHARED_DOWNLOAD_TIMEOUT_MS = CLAIM_TTL_SECONDS * 1000;
-
-const RELEASE_CLAIM_SCRIPT = `-- media-claim release-if-ours
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  redis.call("DEL", KEYS[1])
-  return 1
-end
-return 0`;
+// How long a connection of this process waits on another one's download of
+// the same media before going its own way. It bounds a CDN stream or an
+// ffmpeg run that never settles; a real download of a large video fits well
+// inside it.
+const SHARED_DOWNLOAD_TIMEOUT_MS = 120_000;
 
 // Renews the retention of a stored file's keys only while they still describe
 // that file: KEYS=[owner, record], ARGV=[this instance, the record as read,
-// ttl seconds or "0" to persist]. Answers 0 when the route was replaced or
-// expired in between, which the caller treats as a miss.
+// ttl seconds or "0" to persist]. Answers 0 when another worker replaced the
+// route or it expired in between, which the caller treats as a miss.
 const RENEW_RECORD_SCRIPT = `-- media-record-renew
 if redis.call("GET", KEYS[1]) ~= ARGV[1] or redis.call("GET", KEYS[2]) ~= ARGV[2] then
   return 0
@@ -67,32 +48,21 @@ else
 end
 return 1`;
 
-// KEYS[1]=claim, ARGV[1]=the holder observed for the whole wait, ARGV[2]=our
-// token, ARGV[3]=ttl. Only one waiter can replace a given holder.
-const TAKE_OVER_CLAIM_SCRIPT = `-- media-claim steal-if-stale
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  redis.call("SET", KEYS[1], ARGV[2], "EX", ARGV[3])
-  return 1
-end
-return 0`;
-
+// What this instance stored under a message id. Only the instance that wrote
+// it reads it back, and only after hashing the file on its own disk: a copy
+// on another worker is never reused, since nothing here can confirm with that
+// worker that the file is still there.
 type MediaRecord = {
   owner: string;
-  // The owner's startedAt when it stored the file: a restart (a new volume
-  // included) publishes another one, and the record stops matching.
-  ownerStartedAt: number;
   fingerprint: string;
   mediaType: MediaType;
   storedSha256: string;
-  storedAt: number;
 };
 
-// Where a message's media ended up: on this instance's disk (with its bytes),
-// or on another live worker's disk, which the proxy reaches through the
-// owner key. `verified` is false for bytes this call downloaded but could not
-// match to the message's fileSha256: they serve the call that downloaded
-// them and nobody else.
-type StoredMedia = { local: boolean; verified: boolean; buffer?: Buffer };
+// The media on this instance's disk, with its bytes. `verified` is false for
+// bytes this call downloaded but could not match to the message's fileSha256:
+// they serve the call that downloaded them and nobody else.
+type StoredMedia = { verified: boolean; buffer: Buffer };
 
 type MediaRequest = {
   messageId: string;
@@ -105,9 +75,6 @@ type MediaRequest = {
   // so no message gets bytes it could not have downloaded itself. Null when
   // either is missing: such media is never shared.
   fingerprint: string | null;
-  // The caller puts the bytes inline in its webhook, so a copy on another
-  // worker does not serve it: it needs the file on this instance.
-  needsLocalCopy: boolean;
   filePath: string;
   mediaMessage: MediaMessage;
   mediaType: MediaType;
@@ -116,10 +83,9 @@ type MediaRequest = {
 // Every member of a group receives a message under the same key.id, so the
 // connections of this process that are in the same group would each download,
 // decrypt and write the same file. The first one does the work, the others
-// await the same promise.
+// await the same promise; one that arrives after it settled finds the stored
+// file through the record.
 const inFlight = new Map<string, Promise<StoredMedia>>();
-
-let claimCounter = 0;
 
 export async function downloadMediaFromMessages(
   messages: BaileysEventMap["messages.upsert"]["messages"],
@@ -129,7 +95,6 @@ export async function downloadMediaFromMessages(
 ): Promise<Record<string, string> | null> {
   const downloadedMedia: Record<string, string> = {};
   const mediaDir = path.resolve(process.cwd(), "media");
-  const includeMedia = options?.includeMedia === true;
 
   const downloadableMessages = messages.filter(
     ({ key, message }) =>
@@ -153,12 +118,10 @@ export async function downloadMediaFromMessages(
           return;
         }
 
-        const filePath = path.join(mediaDir, `${key.id}`);
         const stored = await storeMediaOnce({
           messageId: key.id,
           ...mediaIdentity(mediaMessage),
-          needsLocalCopy: includeMedia,
-          filePath,
+          filePath: path.join(mediaDir, `${key.id}`),
           mediaMessage,
           mediaType,
         });
@@ -171,7 +134,7 @@ export async function downloadMediaFromMessages(
           mediaMessage.mimetype = "audio/ogg; codecs=opus";
         }
 
-        if (includeMedia && stored.buffer) {
+        if (options?.includeMedia) {
           downloadedMedia[key.id] = stored.buffer.toString("base64");
         }
       }),
@@ -222,21 +185,18 @@ function sha256(buffer: Buffer): Buffer {
 
 async function storeMediaOnce(request: MediaRequest): Promise<StoredMedia> {
   if (!request.fingerprint) {
-    return downloadAndStore(request, null);
+    return downloadAndStore(request);
   }
 
-  // The inline preference is not part of the key: every result of a local
-  // download serves both kinds of caller, and an inline caller that gets a
-  // copy on another worker retries below.
   const shareKey = [
     request.messageId,
     request.fingerprint,
     request.mediaType,
   ].join(":");
   // A waiter gets one takeover: when the shared download fails, outlives
-  // SHARED_DOWNLOAD_TIMEOUT_MS, returns bytes it could not verify, or a copy
-  // this caller cannot use, the first waiter to resume starts its own (with
-  // its own media metadata) and the rest join it.
+  // SHARED_DOWNLOAD_TIMEOUT_MS or returns bytes it could not verify, the
+  // first waiter to resume starts its own (with its own media metadata) and
+  // the rest join it.
   for (let attempt = 0; ; attempt += 1) {
     const running = inFlight.get(shareKey);
     if (!running) {
@@ -244,13 +204,11 @@ async function storeMediaOnce(request: MediaRequest): Promise<StoredMedia> {
     }
     try {
       const shared = await running;
-      const usable =
-        shared.verified && (shared.local || !request.needsLocalCopy);
-      if (usable || attempt > 0) {
-        if (usable) {
-          return shared;
-        }
-        return downloadAndStore(request, null);
+      if (shared.verified) {
+        return shared;
+      }
+      if (attempt > 0) {
+        return downloadAndStore(request);
       }
     } catch (error) {
       if (attempt > 0) {
@@ -260,15 +218,16 @@ async function storeMediaOnce(request: MediaRequest): Promise<StoredMedia> {
   }
 }
 
-// Runs the resolution for `shareKey` and lists it for the other connections
-// of this process. The entry is bounded on its own, whether or not anyone
-// waits on it, so a download that never settles cannot hold it forever; the
-// call that started it still waits for the real outcome, as before.
+// Runs the lookup and download for `shareKey` and lists it for the other
+// connections of this process. The entry is bounded on its own, whether or
+// not anyone waits on it, so a download that never settles cannot hold it
+// forever; the call that started it still waits for the real outcome, as
+// before.
 function startShared(
   shareKey: string,
   request: MediaRequest,
 ): Promise<StoredMedia> {
-  const work = resolveMedia(request);
+  const work = findOrDownload(request);
   const entry = withDeadline(work, SHARED_DOWNLOAD_TIMEOUT_MS);
   inFlight.set(shareKey, entry);
   const forget = () => {
@@ -293,113 +252,28 @@ function withDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 }
 
-// Reuses the file when it is already stored where this caller can use it,
-// waits while another connection holds the claim, and downloads it otherwise.
-async function resolveMedia(request: MediaRequest): Promise<StoredMedia> {
-  // A caller that needs a local copy gains nothing from another worker's
-  // download, so it coordinates only with the connections of this instance.
-  const claimKey = mediaClaimKey(
-    [
-      request.messageId,
-      request.fingerprint,
-      request.mediaType,
-      request.needsLocalCopy ? instanceId : "any",
-    ].join(":"),
-  );
-  let holder: string | null = null;
-  let polls = 0;
-  // The record found on the first lookup, if any: another worker's copy is
-  // only trusted when its record is not that one (see findStoredMedia).
-  let firstRecord: string | null | undefined;
-
-  for (;;) {
-    const lookup = await findStoredMedia(request, firstRecord);
-    if (firstRecord === undefined) {
-      firstRecord = lookup.rawRecord;
-    }
-    const stored = lookup.stored;
-    if (stored) {
-      return stored;
-    }
-
-    const claim = await claimDownload(claimKey);
-    if (claim.kind === "unavailable") {
-      // Without Redis there is nobody to coordinate with: download as before
-      // this claim existed rather than lose the media.
-      return downloadAndStore(request, null);
-    }
-    if (claim.kind === "won") {
-      // The holder this call was waiting on may have stored the file and
-      // released the claim between the check above and the claim.
-      const { stored: storedMeanwhile } = await findStoredMedia(
-        request,
-        firstRecord,
-      );
-      if (storedMeanwhile) {
-        await releaseClaim(claimKey, claim.token);
-        return storedMeanwhile;
-      }
-      return downloadAndStore(request, { key: claimKey, token: claim.token });
-    }
-
-    if (claim.holder !== holder) {
-      holder = claim.holder;
-      polls = 0;
-    }
-    polls += 1;
-    if (holder && polls > CLAIM_MAX_POLLS) {
-      const token = await takeOverClaim(claimKey, holder);
-      if (token) {
-        logger.warn(
-          "Media %s claimed by %s for %dms; downloading it here",
-          request.messageId,
-          holder,
-          CLAIM_POLL_INTERVAL_MS * CLAIM_MAX_POLLS,
-        );
-        return downloadAndStore(request, { key: claimKey, token });
-      }
-      // Another waiter took it over: wait for that one.
-      polls = 0;
-    }
-
-    await asyncSleep(CLAIM_POLL_INTERVAL_MS);
-  }
+async function findOrDownload(request: MediaRequest): Promise<StoredMedia> {
+  return (await findStoredMedia(request)) ?? downloadAndStore(request);
 }
 
-// Whether the media is stored where this caller can serve it from. Any doubt
+// The file this instance stored for the same media, when its record says so
+// and the bytes on disk still hash to what the record names. Any doubt
 // answers null, which downloads it again: a duplicate download costs time, a
-// webhook pointing at the wrong bytes or at a file nobody can serve loses the
-// media.
-//
-// A file on another worker is reused only when this call watched it being
-// stored: its record is not the one this call found on its first lookup
-// (undefined: this is the first lookup, so nothing remote is trusted yet),
-// and the run of the owner's process that wrote it is alive now. Nothing here
-// can ask the owner whether a file it stored earlier is still on its disk (a
-// different sweep setting, a replaced volume), so an earlier record is never
-// trusted for another worker's copy, and the comparison is between records,
-// not between two machines' clocks. What makes a watched record proof is the
-// owner's side of the rule: downloadAndStore removes a record before touching
-// the file it names. The members of a group receive a message within seconds
-// of each other, which is the case this exists for.
+// webhook pointing at the wrong bytes loses the media.
 async function findStoredMedia(
   request: MediaRequest,
-  firstRecord: string | null | undefined,
-): Promise<{ stored: StoredMedia | null; rawRecord: string | null }> {
+): Promise<StoredMedia | null> {
   const { messageId } = request;
-  let rawRecord: string | null = null;
-  const miss = () => ({ stored: null, rawRecord });
   try {
     // One read of both keys: the proxy routes by the owner key, so the
     // record is only trusted while it names the same owner.
-    const [owner, raw] = (await redis
+    const [owner, rawRecord] = (await redis
       .multi()
       .get(mediaOwnerKey(messageId))
       .get(mediaRecordKey(messageId))
       .exec()) as unknown as [string | null, string | null];
-    rawRecord = raw;
-    if (!owner || !rawRecord) {
-      return miss();
+    if (owner !== instanceId || !rawRecord) {
+      return null;
     }
     const record = JSON.parse(rawRecord) as MediaRecord;
     if (
@@ -407,47 +281,31 @@ async function findStoredMedia(
       record.fingerprint !== request.fingerprint ||
       record.mediaType !== request.mediaType
     ) {
-      return miss();
+      return null;
     }
 
-    if (owner === instanceId) {
-      // The file under the id is rewritten by any message that reuses the
-      // id, including one stored while Redis was out of reach, so the bytes
-      // on disk are checked against the record rather than trusted.
-      const stored = file(request.filePath);
-      if (!(await stored.exists())) {
-        return miss();
-      }
-      const buffer = Buffer.from(await stored.arrayBuffer());
-      if (sha256(buffer).toString("hex") !== record.storedSha256) {
-        return miss();
-      }
-      if (!(await renewRetention(request, rawRecord))) {
-        return miss();
-      }
-      return { stored: { local: true, verified: true, buffer }, rawRecord };
+    // The file under the id is rewritten by any message that reuses the id,
+    // including one stored while Redis was out of reach, so the bytes on
+    // disk are checked against the record rather than trusted.
+    const stored = file(request.filePath);
+    if (!(await stored.exists())) {
+      return null;
     }
-
-    // Only a worker behind the proxy can hand out a file stored on another
-    // instance.
-    if (request.needsLocalCopy || config.cluster.role !== "worker") {
-      return miss();
+    const buffer = Buffer.from(await stored.arrayBuffer());
+    if (sha256(buffer).toString("hex") !== record.storedSha256) {
+      return null;
     }
-    if (firstRecord === undefined || firstRecord === rawRecord) {
-      return miss();
+    if (!(await renewRetention(request, rawRecord))) {
+      return null;
     }
-    const ownerInfo = await getInstance(owner);
-    if (ownerInfo?.startedAt !== record.ownerStartedAt) {
-      return miss();
-    }
-    return { stored: { local: false, verified: true }, rawRecord };
+    return { verified: true, buffer };
   } catch (error) {
     logger.warn(
       "Failed to check stored media %s: %s",
       messageId,
       errorToString(error),
     );
-    return miss();
+    return null;
   }
 }
 
@@ -485,172 +343,75 @@ function ownerKeyTtlSeconds(): number | null {
   );
 }
 
-type Claim =
-  | { kind: "won"; token: string }
-  | { kind: "lost"; holder: string | null }
-  | { kind: "unavailable" };
-
-function nextClaimToken(): string {
-  claimCounter += 1;
-  return `${instanceId}#${incarnationId}#${claimCounter.toString(36)}`;
-}
-
-async function claimDownload(claimKey: string): Promise<Claim> {
-  const token = nextClaimToken();
-  try {
-    const result = await redis.set(claimKey, token, {
-      condition: "NX",
-      expiration: { type: "EX", value: CLAIM_TTL_SECONDS },
-    });
-    if (result === "OK") {
-      return { kind: "won", token };
-    }
-    return { kind: "lost", holder: await redis.get(claimKey) };
-  } catch (error) {
-    logger.warn(
-      "Failed to claim media %s, downloading without a claim: %s",
-      claimKey,
-      errorToString(error),
-    );
-    return { kind: "unavailable" };
-  }
-}
-
-async function takeOverClaim(
-  claimKey: string,
-  holder: string,
-): Promise<string | null> {
-  const token = nextClaimToken();
-  try {
-    const result = await redis.eval(TAKE_OVER_CLAIM_SCRIPT, {
-      keys: [claimKey],
-      arguments: [holder, token, String(CLAIM_TTL_SECONDS)],
-    });
-    return result === 1 ? token : null;
-  } catch (error) {
-    logger.warn(
-      "Failed to take over media claim %s: %s",
-      claimKey,
-      errorToString(error),
-    );
-    return null;
-  }
-}
-
-// Deletes the claim only while it is still this attempt's: one that expired
-// and was taken by another connection is that connection's to release.
-async function releaseClaim(claimKey: string, token: string) {
-  try {
-    await redis.eval(RELEASE_CLAIM_SCRIPT, {
-      keys: [claimKey],
-      arguments: [token],
-    });
-  } catch (error) {
-    logger.warn(
-      "Failed to release media claim %s: %s",
-      claimKey,
-      errorToString(error),
-    );
-  }
-}
-
-async function downloadAndStore(
-  request: MediaRequest,
-  claim: { key: string; token: string } | null,
-): Promise<StoredMedia> {
+async function downloadAndStore(request: MediaRequest): Promise<StoredMedia> {
   const { messageId, filePath, mediaMessage, mediaType } = request;
-  try {
-    const stream = await downloadContentFromMessage(mediaMessage, mediaType);
-    let fileBuffer = await streamToBuffer(stream);
+  const stream = await downloadContentFromMessage(mediaMessage, mediaType);
+  let fileBuffer = await streamToBuffer(stream);
 
-    // The download is decrypted with the message's key and never checked
-    // against its fileSha256, so a record is only published, and the bytes
-    // only shared, when they really have the hash they will be matched by.
-    // Media that cannot be shared is never hashed: a large video blocks the
-    // event loop for the whole pass.
-    const plaintextDigest =
-      request.fingerprint === null ? null : sha256(fileBuffer);
-    const verified =
-      plaintextDigest !== null &&
-      plaintextDigest.toString("base64") === request.fileSha256;
+  // The download is decrypted with the message's key and never checked
+  // against its fileSha256, so a record is only published, and the bytes
+  // only shared, when they really have the hash they will be matched by.
+  // Media that cannot be shared is never hashed: a large video blocks the
+  // event loop for the whole pass.
+  const plaintextDigest =
+    request.fingerprint === null ? null : sha256(fileBuffer);
+  const verified =
+    plaintextDigest !== null &&
+    plaintextDigest.toString("base64") === request.fileSha256;
 
-    if (mediaType === "audio") {
-      fileBuffer = await preprocessAudio(fileBuffer, "ogg-low");
-    }
-
-    // A record vouches for the file it names to the other workers, which
-    // never look at the file themselves, so it goes before the file is
-    // touched. A worker that cannot remove it leaves the file alone; in
-    // standalone nobody trusts a record without hashing the file, so the
-    // write goes ahead as before.
-    try {
-      await redis.del(mediaRecordKey(messageId));
-    } catch (error) {
-      if (config.cluster.role === "worker") {
-        throw error;
-      }
-    }
-
-    await file(filePath).write(fileBuffer);
-
-    // The file lives on this instance's local disk; record who has it so
-    // a proxy can route GET /media/:messageId here. The record goes in the
-    // same transaction, or is dropped there when these bytes cannot be
-    // vouched for.
-    const ttl = ownerKeyTtlSeconds();
-    const expiration =
-      ttl === null
-        ? undefined
-        : { expiration: { type: "EX" as const, value: ttl } };
-    try {
-      const transaction = redis.multi();
-      if (verified && request.fingerprint && plaintextDigest) {
-        const storedDigest =
-          mediaType === "audio" ? sha256(fileBuffer) : plaintextDigest;
-        const record: MediaRecord = {
-          owner: instanceId,
-          ownerStartedAt: startedAt,
-          fingerprint: request.fingerprint,
-          mediaType,
-          storedSha256: storedDigest.toString("hex"),
-          storedAt: Date.now(),
-        };
-        transaction.set(
-          mediaRecordKey(messageId),
-          JSON.stringify(record),
-          expiration,
-        );
-      } else {
-        transaction.del(mediaRecordKey(messageId));
-      }
-      transaction.set(mediaOwnerKey(messageId), instanceId, expiration);
-      await transaction.exec();
-    } catch (error) {
-      if (config.cluster.role === "worker") {
-        // Behind a proxy the owner key is the only route to this file —
-        // without it the blob is unreachable garbage. Remove it and fail
-        // the download so the error is visible instead of silent.
-        await unlink(filePath).catch(() => {});
-        throw error;
-      }
-      // Standalone serves media straight from local disk; the key is
-      // only a routing hint, so keep the file and just log.
-      logger.warn(
-        "Failed to record media owner for %s: %s",
-        messageId,
-        errorToString(error),
-      );
-    }
-
-    return { local: true, verified, buffer: fileBuffer };
-  } finally {
-    // The record, written above, is what the waiting connections read; the
-    // claim only has to last until then. On failure, releasing it lets the
-    // next connection that polls take the download over.
-    if (claim) {
-      await releaseClaim(claim.key, claim.token);
-    }
+  if (mediaType === "audio") {
+    fileBuffer = await preprocessAudio(fileBuffer, "ogg-low");
   }
+
+  await file(filePath).write(fileBuffer);
+
+  // The file lives on this instance's local disk; record who has it so a
+  // proxy can route GET /media/:messageId here. The record goes in the same
+  // transaction, or is dropped there when these bytes cannot be vouched for.
+  const ttl = ownerKeyTtlSeconds();
+  const expiration =
+    ttl === null
+      ? undefined
+      : { expiration: { type: "EX" as const, value: ttl } };
+  try {
+    const transaction = redis.multi();
+    if (verified && request.fingerprint && plaintextDigest) {
+      const storedDigest =
+        mediaType === "audio" ? sha256(fileBuffer) : plaintextDigest;
+      const record: MediaRecord = {
+        owner: instanceId,
+        fingerprint: request.fingerprint,
+        mediaType,
+        storedSha256: storedDigest.toString("hex"),
+      };
+      transaction.set(
+        mediaRecordKey(messageId),
+        JSON.stringify(record),
+        expiration,
+      );
+    } else {
+      transaction.del(mediaRecordKey(messageId));
+    }
+    transaction.set(mediaOwnerKey(messageId), instanceId, expiration);
+    await transaction.exec();
+  } catch (error) {
+    if (config.cluster.role === "worker") {
+      // Behind a proxy the owner key is the only route to this file —
+      // without it the blob is unreachable garbage. Remove it and fail
+      // the download so the error is visible instead of silent.
+      await unlink(filePath).catch(() => {});
+      throw error;
+    }
+    // Standalone serves media straight from local disk; the key is
+    // only a routing hint, so keep the file and just log.
+    logger.warn(
+      "Failed to record media owner for %s: %s",
+      messageId,
+      errorToString(error),
+    );
+  }
+
+  return { verified, buffer: fileBuffer };
 }
 
 // normalizeMessageContent unwraps ephemeral, view-once, edited,
