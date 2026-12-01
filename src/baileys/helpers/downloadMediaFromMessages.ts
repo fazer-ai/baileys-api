@@ -308,10 +308,16 @@ async function resolveMedia(request: MediaRequest): Promise<StoredMedia> {
   );
   let holder: string | null = null;
   let polls = 0;
-  const startedWaitingAt = Date.now();
+  // The record found on the first lookup, if any: another worker's copy is
+  // only trusted when its record is not that one (see findStoredMedia).
+  let firstRecord: string | null | undefined;
 
   for (;;) {
-    const stored = await findStoredMedia(request, startedWaitingAt);
+    const lookup = await findStoredMedia(request, firstRecord);
+    if (firstRecord === undefined) {
+      firstRecord = lookup.rawRecord;
+    }
+    const stored = lookup.stored;
     if (stored) {
       return stored;
     }
@@ -325,7 +331,10 @@ async function resolveMedia(request: MediaRequest): Promise<StoredMedia> {
     if (claim.kind === "won") {
       // The holder this call was waiting on may have stored the file and
       // released the claim between the check above and the claim.
-      const storedMeanwhile = await findStoredMedia(request, startedWaitingAt);
+      const { stored: storedMeanwhile } = await findStoredMedia(
+        request,
+        firstRecord,
+      );
       if (storedMeanwhile) {
         await releaseClaim(claimKey, claim.token);
         return storedMeanwhile;
@@ -363,28 +372,34 @@ async function resolveMedia(request: MediaRequest): Promise<StoredMedia> {
 // media.
 //
 // A file on another worker is reused only when this call watched it being
-// stored: the record was written after this call started waiting, by the run
-// of the owner's process that is alive now. Nothing here can ask the owner
-// whether a file it stored earlier is still on its disk (a different sweep
-// setting, a replaced volume, a failed publication that unlinked it), so an
-// earlier record is never trusted for another worker's copy. The members of a
-// group receive a message within seconds of each other, which is the case
-// this exists for.
+// stored: its record is not the one this call found on its first lookup
+// (undefined: this is the first lookup, so nothing remote is trusted yet),
+// and the run of the owner's process that wrote it is alive now. Nothing here
+// can ask the owner whether a file it stored earlier is still on its disk (a
+// different sweep setting, a replaced volume), so an earlier record is never
+// trusted for another worker's copy, and the comparison is between records,
+// not between two machines' clocks. What makes a watched record proof is the
+// owner's side of the rule: downloadAndStore removes a record before touching
+// the file it names. The members of a group receive a message within seconds
+// of each other, which is the case this exists for.
 async function findStoredMedia(
   request: MediaRequest,
-  startedWaitingAt: number,
-): Promise<StoredMedia | null> {
+  firstRecord: string | null | undefined,
+): Promise<{ stored: StoredMedia | null; rawRecord: string | null }> {
   const { messageId } = request;
+  let rawRecord: string | null = null;
+  const miss = () => ({ stored: null, rawRecord });
   try {
     // One read of both keys: the proxy routes by the owner key, so the
     // record is only trusted while it names the same owner.
-    const [owner, rawRecord] = (await redis
+    const [owner, raw] = (await redis
       .multi()
       .get(mediaOwnerKey(messageId))
       .get(mediaRecordKey(messageId))
       .exec()) as unknown as [string | null, string | null];
+    rawRecord = raw;
     if (!owner || !rawRecord) {
-      return null;
+      return miss();
     }
     const record = JSON.parse(rawRecord) as MediaRecord;
     if (
@@ -392,7 +407,7 @@ async function findStoredMedia(
       record.fingerprint !== request.fingerprint ||
       record.mediaType !== request.mediaType
     ) {
-      return null;
+      return miss();
     }
 
     if (owner === instanceId) {
@@ -401,38 +416,38 @@ async function findStoredMedia(
       // on disk are checked against the record rather than trusted.
       const stored = file(request.filePath);
       if (!(await stored.exists())) {
-        return null;
+        return miss();
       }
       const buffer = Buffer.from(await stored.arrayBuffer());
       if (sha256(buffer).toString("hex") !== record.storedSha256) {
-        return null;
+        return miss();
       }
       if (!(await renewRetention(request, rawRecord))) {
-        return null;
+        return miss();
       }
-      return { local: true, verified: true, buffer };
+      return { stored: { local: true, verified: true, buffer }, rawRecord };
     }
 
     // Only a worker behind the proxy can hand out a file stored on another
     // instance.
     if (request.needsLocalCopy || config.cluster.role !== "worker") {
-      return null;
+      return miss();
     }
-    if (record.storedAt < startedWaitingAt) {
-      return null;
+    if (firstRecord === undefined || firstRecord === rawRecord) {
+      return miss();
     }
     const ownerInfo = await getInstance(owner);
     if (ownerInfo?.startedAt !== record.ownerStartedAt) {
-      return null;
+      return miss();
     }
-    return { local: false, verified: true };
+    return { stored: { local: false, verified: true }, rawRecord };
   } catch (error) {
     logger.warn(
       "Failed to check stored media %s: %s",
       messageId,
       errorToString(error),
     );
-    return null;
+    return miss();
   }
 }
 
@@ -561,6 +576,19 @@ async function downloadAndStore(
 
     if (mediaType === "audio") {
       fileBuffer = await preprocessAudio(fileBuffer, "ogg-low");
+    }
+
+    // A record vouches for the file it names to the other workers, which
+    // never look at the file themselves, so it goes before the file is
+    // touched. A worker that cannot remove it leaves the file alone; in
+    // standalone nobody trusts a record without hashing the file, so the
+    // write goes ahead as before.
+    try {
+      await redis.del(mediaRecordKey(messageId));
+    } catch (error) {
+      if (config.cluster.role === "worker") {
+        throw error;
+      }
     }
 
     await file(filePath).write(fileBuffer);

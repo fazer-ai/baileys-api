@@ -767,6 +767,18 @@ describe("downloadMediaFromMessages", () => {
         expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
       });
 
+      it("is downloaded again when the record was there on the first lookup, whatever its clock says", async () => {
+        // The owner's clock runs ahead of this worker's.
+        storedOn("DEDUPE40", "other-instance", {
+          storedAt: Date.now() + 60_000,
+        });
+        liveInstance("other-instance");
+
+        await asWorker(() => downloadMediaFromMessages(groupImage("DEDUPE40")));
+
+        expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      });
+
       it("is downloaded again when that instance is gone", async () => {
         await asWorker(() =>
           withGetSpy(publishedWhileWaiting("DEDUPE12", "dead-instance"), () =>
@@ -838,6 +850,97 @@ describe("downloadMediaFromMessages", () => {
           DOWNLOADED.toString("base64"),
         );
       });
+    });
+
+    it("removes the record before rewriting the file it names", async () => {
+      await storedHere("DEDUPE41");
+      stringData.set(
+        mediaRecordKey("DEDUPE41"),
+        JSON.stringify({
+          owner: instanceId,
+          ownerStartedAt: startedAt,
+          fingerprint: identityOf("b3RoZXI="),
+          mediaType: "image",
+          storedSha256: hexOf("stored-bytes"),
+          storedAt: Date.now(),
+        }),
+      );
+      const order: string[] = [];
+      const realDel = (redis.del as any).getMockImplementation();
+      const realMulti = (redis.multi as any).getMockImplementation();
+      (redis.del as any).mockImplementation(async (key: string) => {
+        if (key === mediaRecordKey("DEDUPE41")) {
+          order.push(
+            `del while file is ${await file(mediaPath("DEDUPE41")).text()}`,
+          );
+        }
+        return realDel(key);
+      });
+      (redis.multi as any).mockImplementation(() => {
+        const chain = realMulti();
+        const realExec = chain.exec;
+        chain.exec = async () => {
+          order.push("publish");
+          return realExec();
+        };
+        return chain;
+      });
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE41"));
+      } finally {
+        (redis.del as any).mockImplementation(realDel);
+        (redis.multi as any).mockImplementation(realMulti);
+      }
+
+      expect(order).toContain("del while file is stored-bytes");
+      expect(order.indexOf("del while file is stored-bytes")).toBeLessThan(
+        order.lastIndexOf("publish"),
+      );
+    });
+
+    it("leaves the file alone on a worker that cannot remove the record", async () => {
+      await file(mediaPath("DEDUPE42")).write("old-bytes");
+      const realDel = (redis.del as any).getMockImplementation();
+      (redis.del as any).mockImplementation(async (key: string) => {
+        if (key === mediaRecordKey("DEDUPE42")) {
+          throw new Error("redis down");
+        }
+        return realDel(key);
+      });
+
+      let result: Record<string, string> | null = null;
+      try {
+        await asWorker(async () => {
+          result = await downloadMediaFromMessages(groupImage("DEDUPE42"), {
+            includeMedia: true,
+          });
+        });
+      } finally {
+        (redis.del as any).mockImplementation(realDel);
+      }
+
+      expect(result).toBeNull();
+      expect(await file(mediaPath("DEDUPE42")).text()).toBe("old-bytes");
+    });
+
+    it("still writes the file in standalone when the record cannot be removed", async () => {
+      await file(mediaPath("DEDUPE43")).write("old-bytes");
+      const realDel = (redis.del as any).getMockImplementation();
+      (redis.del as any).mockImplementation(async (key: string) => {
+        if (key === mediaRecordKey("DEDUPE43")) {
+          throw new Error("redis down");
+        }
+        return realDel(key);
+      });
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE43"));
+      } finally {
+        (redis.del as any).mockImplementation(realDel);
+      }
+
+      expect(await file(mediaPath("DEDUPE43")).text()).toBe("chunk1chunk2");
     });
 
     it("treats a local file whose route changed before the renewal as a miss", async () => {
