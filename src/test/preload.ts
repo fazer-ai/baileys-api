@@ -366,6 +366,18 @@ const mockRedis = {
         queue({ op: "hGet", args: [key, field] });
         return chain;
       },
+      set: (key: string, value: string, options?: any) => {
+        queue({ op: "set", args: [key, value, options] });
+        return chain;
+      },
+      get: (key: string) => {
+        queue({ op: "get", args: [key] });
+        return chain;
+      },
+      del: (key: string) => {
+        queue({ op: "del", args: [key] });
+        return chain;
+      },
       // MULTI/EXEC and a plain pipeline run the same commands here; only the
       // real server tells them apart, and no spec asserts on that difference.
       exec: mock(async () => runQueued()),
@@ -405,6 +417,21 @@ const mockRedis = {
         } else if (cmd.op === "hGet") {
           const [key, field] = cmd.args;
           results.push(hashData.get(key)?.get(field) ?? null);
+        } else if (cmd.op === "set") {
+          const [key, value, options] = cmd.args;
+          stringData.set(key, value);
+          if (options?.expiration) {
+            expirations.set(key, options.expiration);
+          } else {
+            expirations.delete(key);
+          }
+          results.push("OK");
+        } else if (cmd.op === "get") {
+          results.push(stringData.get(cmd.args[0]) ?? null);
+        } else if (cmd.op === "del") {
+          const existed = stringData.delete(cmd.args[0]) ? 1 : 0;
+          expirations.delete(cmd.args[0]);
+          results.push(existed);
         }
       }
       return results;

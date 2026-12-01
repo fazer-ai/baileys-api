@@ -31,8 +31,11 @@ export const mediaOwnerKey = (messageId: string) =>
 export const mediaClaimKey = (messageId: string) =>
   `@baileys-api:media-claim:${messageId}`;
 
-// The fileSha256 of the media stored under a message id. The id alone does not
-// identify the bytes (the send endpoint accepts a caller-chosen messageId), so a
-// stored file is only reused for a message whose media has the same hash.
-export const mediaFingerprintKey = (messageId: string) =>
-  `@baileys-api:media-fingerprint:${messageId}`;
+// What is stored under a message id's media file, as one JSON record written
+// in the same transaction as the owner key: the owner, the fileSha256 and type
+// of the media it came from, the sha256 of the stored bytes and when they were
+// stored. The id alone does not identify the bytes (the send endpoint accepts a
+// caller-chosen messageId), so a stored file is only reused for a message whose
+// media matches the record, and only while the file still matches it.
+export const mediaRecordKey = (messageId: string) =>
+  `@baileys-api:media-record:${messageId}`;
