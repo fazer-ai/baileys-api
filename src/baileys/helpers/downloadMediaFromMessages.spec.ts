@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, type mock } from "bun:test";
 import { createHash } from "node:crypto";
-import { unlink } from "node:fs/promises";
+import { stat, unlink, utimes } from "node:fs/promises";
 import path from "node:path";
 import { downloadContentFromMessage } from "@whiskeysockets/baileys";
 import { file } from "bun";
 import { instanceId } from "@/cluster/identity";
+import { startedAt } from "@/cluster/instanceRegistry";
 import {
   clusterKeys,
   mediaClaimKey,
@@ -403,22 +404,32 @@ describe("downloadMediaFromMessages", () => {
     // What the preload's downloadContentFromMessage yields, and its hash as
     // WhatsApp would put it in fileSha256.
     const DOWNLOADED = Buffer.from("chunk1chunk2");
-    const FINGERPRINT = createHash("sha256")
+    const FILE_SHA256 = createHash("sha256")
       .update(DOWNLOADED)
       .digest("base64");
+    const MEDIA_KEY = Buffer.from("media-key-of-the-attachment");
+    const identityOf = (fileSha256: string, mediaKey = MEDIA_KEY) =>
+      `${fileSha256}.${createHash("sha256").update(mediaKey).digest("base64")}`;
+    const FINGERPRINT = identityOf(FILE_SHA256);
     const hexOf = (bytes: string | Buffer) =>
       createHash("sha256").update(bytes).digest("hex");
+    const OTHER_STARTED_AT = 1_700_000_000_000;
     const mediaPath = (id: string) => path.resolve(process.cwd(), "media", id);
     const claimOf = (id: string, scope = "any") =>
       mediaClaimKey(`${id}:${FINGERPRINT}:image:${scope}`);
-    const groupImage = (id: string, fingerprint = FINGERPRINT) =>
+    const groupImage = (
+      id: string,
+      fileSha256 = FILE_SHA256,
+      mediaKey: Buffer | null = MEDIA_KEY,
+    ) =>
       [
         {
           key: { id },
           message: {
             imageMessage: {
               url: `https://example.com/${id}`,
-              fileSha256: Buffer.from(fingerprint, "base64"),
+              fileSha256: Buffer.from(fileSha256, "base64"),
+              ...(mediaKey ? { mediaKey } : {}),
             },
           },
         },
@@ -432,6 +443,7 @@ describe("downloadMediaFromMessages", () => {
         mediaType: string;
         fingerprint: string;
         owner: string;
+        ownerStartedAt: number;
       }> = {},
     ) => {
       stringData.set(mediaOwnerKey(id), owner);
@@ -439,6 +451,7 @@ describe("downloadMediaFromMessages", () => {
         mediaRecordKey(id),
         JSON.stringify({
           owner,
+          ownerStartedAt: owner === instanceId ? startedAt : OTHER_STARTED_AT,
           fingerprint: FINGERPRINT,
           mediaType: "image",
           storedSha256: hexOf(DOWNLOADED),
@@ -451,8 +464,11 @@ describe("downloadMediaFromMessages", () => {
       await file(mediaPath(id)).write(bytes);
       storedOn(id, instanceId, { storedSha256: hexOf(bytes) });
     };
-    const liveInstance = (id: string) =>
-      stringData.set(clusterKeys.instance(id), "{}");
+    const liveInstance = (id: string, started = OTHER_STARTED_AT) =>
+      stringData.set(
+        clusterKeys.instance(id),
+        JSON.stringify({ instanceId: id, startedAt: started }),
+      );
     // Runs `body` with redis.get answering through `spy` first.
     const withGetSpy = async (
       spy: (key: string) => void,
@@ -527,7 +543,8 @@ describe("downloadMediaFromMessages", () => {
           message: {
             documentMessage: {
               url: "https://example.com/DEDUPE28",
-              fileSha256: Buffer.from(FINGERPRINT, "base64"),
+              fileSha256: Buffer.from(FILE_SHA256, "base64"),
+              mediaKey: MEDIA_KEY,
             },
           },
         },
@@ -557,7 +574,7 @@ describe("downloadMediaFromMessages", () => {
     it("downloads again when the record under the id is for another hash", async () => {
       await storedHere("DEDUPE4");
       storedOn("DEDUPE4", instanceId, {
-        fingerprint: "b3RoZXI=",
+        fingerprint: identityOf("b3RoZXI="),
         storedSha256: hexOf("stored-bytes"),
       });
 
@@ -624,6 +641,73 @@ describe("downloadMediaFromMessages", () => {
       expect(stringData.has(mediaRecordKey("DEDUPE9"))).toBe(false);
     });
 
+    it("does not hand a stored file to a message with another media key", async () => {
+      await storedHere("DEDUPE29");
+
+      await downloadMediaFromMessages(
+        groupImage("DEDUPE29", FILE_SHA256, Buffer.from("another-media-key")),
+      );
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("never shares media whose message carries no media key", async () => {
+      await storedHere("DEDUPE30");
+
+      await Promise.all([
+        downloadMediaFromMessages(groupImage("DEDUPE30", FILE_SHA256, null)),
+        downloadMediaFromMessages(groupImage("DEDUPE30", FILE_SHA256, null)),
+      ]);
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not pass bytes that fail the hash check on to waiting connections", async () => {
+      await Promise.all([
+        downloadMediaFromMessages(groupImage("DEDUPE31", "bm90LWl0")),
+        downloadMediaFromMessages(groupImage("DEDUPE31", "bm90LWl0")),
+      ]);
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(2);
+    });
+
+    it("shares one download between connections with and without inline media", async () => {
+      const [inline, plain] = await Promise.all([
+        downloadMediaFromMessages(groupImage("DEDUPE32"), {
+          includeMedia: true,
+        }),
+        downloadMediaFromMessages(groupImage("DEDUPE32")),
+      ]);
+
+      expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      expect(inline?.DEDUPE32).toBe(DOWNLOADED.toString("base64"));
+      expect(plain).toBeNull();
+    });
+
+    it("renews the file's retention when it is reused", async () => {
+      await storedHere("DEDUPE33");
+      const old = new Date(Date.now() - 60 * 60 * 1000);
+      await utimes(mediaPath("DEDUPE33"), old, old);
+      const cleanup = config.media.cleanupEnabled;
+      config.media.cleanupEnabled = true;
+
+      try {
+        await downloadMediaFromMessages(groupImage("DEDUPE33"));
+      } finally {
+        config.media.cleanupEnabled = cleanup;
+      }
+
+      expect(downloadContentFromMessage).not.toHaveBeenCalled();
+      const { mtimeMs } = await stat(mediaPath("DEDUPE33"));
+      expect(Date.now() - mtimeMs).toBeLessThan(60_000);
+      expect(expirations.get(mediaOwnerKey("DEDUPE33"))?.value).toBeGreaterThan(
+        0,
+      );
+      expect(
+        expirations.get(mediaRecordKey("DEDUPE33"))?.value,
+      ).toBeGreaterThan(0);
+    });
+
     it("never shares media whose message carries no hash", async () => {
       const unhashed = (id: string) =>
         [
@@ -659,6 +743,56 @@ describe("downloadMediaFromMessages", () => {
 
         expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
         expect(stringData.get(mediaOwnerKey("DEDUPE12"))).toBe(instanceId);
+      });
+
+      it("is downloaded here by an inline caller that joined a lookup ending on that copy", async () => {
+        storedOn("DEDUPE36", "other-instance");
+        liveInstance("other-instance");
+
+        let inline: Record<string, string> | null = null;
+        await asWorker(async () => {
+          [, inline] = await Promise.all([
+            downloadMediaFromMessages(groupImage("DEDUPE36")),
+            downloadMediaFromMessages(groupImage("DEDUPE36"), {
+              includeMedia: true,
+            }),
+          ]);
+        });
+
+        expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+        expect((inline as Record<string, string> | null)?.DEDUPE36).toBe(
+          DOWNLOADED.toString("base64"),
+        );
+      });
+
+      it("is downloaded again when that instance restarted since it stored the file", async () => {
+        storedOn("DEDUPE34", "other-instance");
+        liveInstance("other-instance", OTHER_STARTED_AT + 1);
+
+        await asWorker(() => downloadMediaFromMessages(groupImage("DEDUPE34")));
+
+        expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
+      });
+
+      it("is downloaded again when the sweep's age limit is shorter than the reuse window", async () => {
+        storedOn("DEDUPE35", "other-instance", {
+          storedAt: Date.now() - 5_000,
+        });
+        liveInstance("other-instance");
+        const media = { ...config.media };
+        config.media.cleanupEnabled = true;
+        // Files older than 7.2s are swept.
+        config.media.maxAgeHours = 0.002;
+
+        try {
+          await asWorker(() =>
+            downloadMediaFromMessages(groupImage("DEDUPE35")),
+          );
+        } finally {
+          Object.assign(config.media, media);
+        }
+
+        expect(downloadContentFromMessage).toHaveBeenCalledTimes(1);
       });
 
       it("is downloaded again once it was stored too long ago to vouch for", async () => {
@@ -916,6 +1050,7 @@ describe("downloadMediaFromMessages", () => {
         mediaRecordKey("DEDUPE27"),
         JSON.stringify({
           owner: instanceId,
+          ownerStartedAt: startedAt,
           fingerprint: FINGERPRINT,
           mediaType: "audio",
           storedSha256: hexOf("ogg"),
@@ -929,7 +1064,8 @@ describe("downloadMediaFromMessages", () => {
             audioMessage: {
               url: "https://example.com/a",
               mimetype: "audio/mp4",
-              fileSha256: Buffer.from(FINGERPRINT, "base64"),
+              fileSha256: Buffer.from(FILE_SHA256, "base64"),
+              mediaKey: MEDIA_KEY,
             },
           },
         },

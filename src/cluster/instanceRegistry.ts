@@ -14,7 +14,9 @@ export interface InstanceInfo {
   startedAt: number;
 }
 
-const startedAt = Date.now();
+// Exported so state this process writes can be tied to this run of it: a
+// restart, even under a pinned INSTANCE_ID, publishes a different value.
+export const startedAt = Date.now();
 
 // Liveness in the registry is the heartbeat TTL itself: an instance that
 // stops heartbeating (crash, SIGKILL, partition) disappears after
