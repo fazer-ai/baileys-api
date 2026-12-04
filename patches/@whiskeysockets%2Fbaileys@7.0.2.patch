@@ -78,57 +78,11 @@ index 311fb3ef977e3f8bd091650e2f484ce57f12e91c..b1d29fdf662b7afb2649ff876f359a3d
          for (const event of events) {
              this.socket?.on(event, (...args) => this.emit(event, ...args));
          }
-diff --git a/lib/Socket/messages-recv.js b/lib/Socket/messages-recv.js
-index f2003ac00ef223468c432a1bbe0a0eb02c1453b2..5df8e26e4bb63a6dfea0708e5d7874ba8cf7b221 100644
---- a/lib/Socket/messages-recv.js
-+++ b/lib/Socket/messages-recv.js
-@@ -1576,11 +1576,30 @@ export const makeMessagesRecvSocket = (config) => {
-             return exec(node, false).catch(err => onUnexpectedError(err, identifier));
-         }
-     };
-+    // WhatsApp delivers <status> stanzas to companions and expects an ack for each one, like any
-+    // other stanza. Upstream registers no handler for the tag, so nothing is sent back and the
-+    // server ends the stream about 50 minutes later with
-+    // <stream:error><ack class="status" .../></stream:error>, which surfaces as a 500 and a
-+    // reconnect, every 50 minutes, for every number that receives them. Some of those reconnects
-+    // come back with the socket open but no messages or receipts arriving. The plain ack is what
-+    // the server asks for: buildAckStanza already copies id, from and type, and class is the tag.
-+    // Upstream fix: WhiskeySockets/Baileys#2866 (issue #2858).
-+    const handleStatus = async (node) => {
-+        try {
-+            await sendMessageAck(node);
-+        }
-+        catch (error) {
-+            onUnexpectedError(error, 'acking status stanza');
-+        }
-+    };
-     const offlineNodeProcessor = makeOfflineNodeProcessor(new Map([
-         ['message', handleMessage],
-         ['call', handleCall],
-         ['receipt', handleReceipt],
--        ['notification', handleNotification]
-+        ['notification', handleNotification],
-+        // An offline <status> goes through the queue in order with the other offline nodes;
-+        // without this entry it would be dropped as an unknown type and never acked.
-+        ['status', handleStatus]
-     ]), {
-         isWsOpen: () => ws.isOpen,
-         onUnexpectedError,
-@@ -1621,6 +1640,9 @@ export const makeMessagesRecvSocket = (config) => {
-     ws.on('CB:notification', async (node) => {
-         await processNode('notification', node, 'handling notification', handleNotification);
-     });
-+    ws.on('CB:status', async (node) => {
-+        await processNode('status', node, 'acking status stanza', handleStatus);
-+    });
-     ws.on('CB:ack,class:message', (node) => {
-         handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
-     });
 diff --git a/lib/Socket/socket.js b/lib/Socket/socket.js
-index ae34a8f315a0b9fd101472cc69e59624c6c63861..c4ddb74ddb49d1e161e6746147fca17e949e4b35 100644
+index 8a7e81e1d8b59a03608121a9b9207bc4aa0d8a49..c48fe05c4f18a07ca7dc2b3592b1bdb04e74a79a 100644
 --- a/lib/Socket/socket.js
 +++ b/lib/Socket/socket.js
-@@ -277,6 +277,9 @@ export const makeSocket = (config) => {
+@@ -278,6 +278,9 @@ export const makeSocket = (config) => {
      const socketEndHandlers = [];
      /** log & process any unexpected errors */
      const onUnexpectedError = (err, msg) => {
@@ -184,10 +138,10 @@ index 0004fb678bf732ec3fd5ec35ae48594bd5960c43..c0802d9e512724d06ef8f3bdd52f0325
  export type MessageGenerationOptionsFromContent = MiscMessageGenerationOptions & {
      userJid: string;
 diff --git a/lib/Types/Socket.d.ts b/lib/Types/Socket.d.ts
-index f9623cb6f91b9c9eedfedef730b6d88b319fe06a..7dbf0326c504e509e8620a4ea7442c67e2b77af4 100644
+index 949b75bc3d034dbdfbe5b07a5f584265338d8e34..05c1b7a50ff463c479a5e292771ac3650f52f20e 100644
 --- a/lib/Types/Socket.d.ts
 +++ b/lib/Types/Socket.d.ts
-@@ -122,7 +122,10 @@ export type SocketConfig = {
+@@ -133,7 +133,10 @@ export type SocketConfig = {
          snapshot: boolean;
      };
      /** options for HTTP fetch requests */
@@ -310,13 +264,16 @@ index 24a358326a704e3f95b27ad996d2bc5e8ecfd101..f5a738f2b7d501ece18be53032540b05
                  releaseTxMutexRef(key);
              }
 diff --git a/lib/Utils/link-preview.js b/lib/Utils/link-preview.js
-index 0f4ff1ce169432faa8b0a7d2e2bca874c1d8092d..24684dd8d1f1796b5d63157ed6ad4a29c11dd301 100644
+index d52de41084f273570c9a60f5b266fb17ac425602..48e8459dc3429906de64805df202260e9197976d 100644
 --- a/lib/Utils/link-preview.js
 +++ b/lib/Utils/link-preview.js
-@@ -1,6 +1,142 @@
- import { prepareWAMessageMedia } from './messages.js';
- import { extractImageThumb, getHttpStream } from './messages-media.js';
- const THUMBNAIL_WIDTH_PX = 192;
+@@ -304,6 +304,65 @@ const readPreviewHtml = async ({ body, headers }) => {
+     }
+     return decoder.decode(Buffer.concat(chunks).subarray(0, MAX_PREVIEW_HTML_BYTES));
+ };
++// YouTube answers a server-side page fetch with a consent or bot-check page, so
++// a generic preview of a video link comes back without the video's title or
++// thumbnail. Its oEmbed endpoint returns both.
 +// The preview budget always applies. A caller's signal can cancel earlier, but
 +// it must not replace the timeout: a signal that never fires would otherwise
 +// let stalled headers or a trickling body hold the send forever.
@@ -349,17 +306,15 @@ index 0f4ff1ce169432faa8b0a7d2e2bca874c1d8092d..24684dd8d1f1796b5d63157ed6ad4a29
 +    if (!videoId) {
 +        throw new Error('Invalid YouTube URL');
 +    }
++    // A fixed public host, so the address check of fetchPreviewResource is not
++    // needed here. Native fetch ignores the `timeout` option, so it becomes a signal:
++    // unbounded, a parked oEmbed request would hold the send until the app-level
++    // deadline gives up and count a stall strike against a healthy keystore.
 +    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
-+    // Native fetch ignores both budgets the caller passes here: the lib's own
-+    // `timeout` (3000, set in messages-send.js) and our `timeoutMs`. Unbounded,
-+    // a parked oEmbed request holds the send until the app-level deadline gives
-+    // up, counts a stall strike against a keystore that is perfectly healthy,
-+    // and leaks the request forever. Prefer the lib's tighter link-preview
-+    // budget: a preview is worth 3s, not two minutes of the caller's send.
-+    const previewTimeoutMs = fetchOpts?.timeout ?? fetchOpts?.timeoutMs;
 +    const response = await fetch(oembedUrl, {
-+        ...fetchOpts,
-+        signal: previewSignal(fetchOpts, previewTimeoutMs)
++        dispatcher: fetchOpts?.dispatcher,
++        headers: fetchOpts?.headers,
++        signal: previewSignal(fetchOpts, fetchOpts?.timeout ?? fetchOpts?.timeoutMs)
 +    });
 +    if (!response.ok) {
 +        throw new Error(`Failed to fetch YouTube oEmbed data: ${response.statusText}`);
@@ -368,126 +323,27 @@ index 0f4ff1ce169432faa8b0a7d2e2bca874c1d8092d..24684dd8d1f1796b5d63157ed6ad4a29
 +    return {
 +        url: videoUrl,
 +        title: data.title,
-+        siteName: 'YouTube',
 +        description: `${data.author_name}`,
-+        mediaType: 'video.other',
-+        contentType: 'text/html; charset=utf-8',
 +        // getUrlInfo reads only images[0] and downscales it to thumbnailWidth
 +        // (192px by default), so prefer the variant that always exists over
 +        // higher-resolution ones that 404 on older or low-quality uploads.
-+        images: [data.thumbnail_url || `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`],
-+        videos: [],
-+        favicons: ['https://www.youtube.com/favicon.ico']
++        images: [data.thumbnail_url || `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`]
 +    };
 +};
-+// link-preview-js's getLinkPreview clears its timer as soon as the headers
-+// arrive and then buffers the whole body with response.text(), before it even
-+// looks at the content type. A link to a multi-GB file therefore gets
-+// downloaded into memory to build a preview (14 GB RSS and a host OOM in
-+// production). So the fetch happens here, bounded, and the library only parses.
-+const MAX_PREVIEW_BODY_BYTES = 5 * 1024 * 1024;
-+const isHtmlContentType = (contentType) => /^\s*(text\/html|application\/xhtml\+xml)\s*(;|$)/i.test(contentType || '');
-+const discardBody = (response) => response.body?.cancel().catch(() => undefined);
-+/** Reads at most maxBytes of the body; undefined when the body is larger */
-+const readCappedText = async (response, maxBytes) => {
-+    const reader = response.body?.getReader();
-+    if (!reader) {
-+        return '';
-+    }
-+    const chunks = [];
-+    let total = 0;
-+    for (;;) {
-+        const { done, value } = await reader.read();
-+        if (done) {
-+            break;
-+        }
-+        total += value.byteLength;
-+        if (total > maxBytes) {
-+            await reader.cancel().catch(() => undefined);
-+            return undefined;
-+        }
-+        chunks.push(value);
-+    }
-+    return Buffer.concat(chunks).toString('utf8');
-+};
-+const getBoundedLinkPreview = async (url, fetchOpts) => {
-+    const { getPreviewFromContent } = await import('link-preview-js');
-+    // The package "exports" map only exposes its index, and the URL gate lives
-+    // in the sibling constants file, so resolve it next to the index.
-+    const { createRequire } = await import('node:module');
-+    const require = createRequire(import.meta.url);
-+    const { CONSTANTS } = require(require.resolve('link-preview-js').replace(/index\.js$/, 'constants.js'));
-+    // Same gate getLinkPreview applied: no preview for loopback, private
-+    // ranges or anything that is not a well-formed public URL.
-+    if (!CONSTANTS.REGEX_VALID_URL.test(url)) {
-+        return undefined;
-+    }
-+    // One budget for the whole request, headers and body alike.
-+    const timeoutMs = fetchOpts?.timeout ?? fetchOpts?.timeoutMs ?? 3000;
-+    // A configured proxy is a URL prefix, as getLinkPreview treated it: the
-+    // request goes through it, and its prefix is stripped from the response URL
-+    // so the preview (and relative image URLs) point at the real page.
-+    const proxyUrl = fetchOpts?.proxyUrl;
-+    const response = await fetch(proxyUrl ? proxyUrl.concat(url) : url, {
-+        headers: fetchOpts?.headers ?? {},
-+        redirect: 'follow',
-+        signal: previewSignal(fetchOpts, timeoutMs)
-+    });
-+    const contentType = response.headers.get('content-type');
-+    const declaredLength = Number(response.headers.get('content-length'));
-+    if (!isHtmlContentType(contentType) ||
-+        declaredLength > MAX_PREVIEW_BODY_BYTES) {
-+        await discardBody(response);
-+        return undefined;
-+    }
-+    const data = await readCappedText(response, MAX_PREVIEW_BODY_BYTES);
-+    if (data === undefined) {
-+        return undefined;
-+    }
-+    const headers = {};
-+    response.headers.forEach((value, key) => {
-+        headers[key] = value;
-+    });
-+    const responseUrl = (proxyUrl ? response.url?.replace(proxyUrl, '') : response.url) || url;
-+    // fetchOpts was the options object of getLinkPreview, so parse-time options
-+    // given there (imagesPropertyType, onResponse) still reach the parser.
-+    return getPreviewFromContent({ url: responseUrl, headers, data }, fetchOpts);
-+};
  /** Fetches an image and generates a thumbnail for it */
- const getCompressedJpegThumbnail = async (url, { thumbnailWidth, fetchOpts }) => {
-     const stream = await getHttpStream(url, fetchOpts);
-@@ -18,35 +154,20 @@ export const getUrlInfo = async (text, opts = {
-     fetchOpts: { timeout: 3000 }
- }) => {
-     try {
--        // retries
--        let retries = 0;
--        const maxRetry = 5;
--        const { getLinkPreview } = await import('link-preview-js');
-         let previewLink = text;
-         if (!text.startsWith('https://') && !text.startsWith('http://')) {
-             previewLink = 'https://' + previewLink;
+ const getCompressedJpegThumbnail = async (url, { thumbnailWidth, fetchOpts }, credentialOrigin) => {
+     const { body } = await fetchPreviewResource(url, fetchOpts, credentialOrigin);
+@@ -329,14 +388,23 @@ export const getUrlInfo = async (text, opts = {
+         if (!URL.canParse(previewLink)) {
+             return undefined;
          }
--        const info = await getLinkPreview(previewLink, {
--            ...opts.fetchOpts,
--            followRedirects: 'follow',
--            handleRedirects: (baseURL, forwardedURL) => {
--                const urlObj = new URL(baseURL);
--                const forwardedURLObj = new URL(forwardedURL);
--                if (retries >= maxRetry) {
--                    return false;
--                }
--                if (forwardedURLObj.hostname === urlObj.hostname ||
--                    forwardedURLObj.hostname === 'www.' + urlObj.hostname ||
--                    'www.' + forwardedURLObj.hostname === urlObj.hostname) {
--                    retries += 1;
--                    return true;
--                }
--                else {
--                    return false;
--                }
--            },
--            headers: opts.fetchOpts?.headers
+-        // fetched here rather than by link-preview-js, so that every hop goes through the address check
+-        const response = await fetchPreviewResource(previewLink, opts.fetchOpts);
+-        const info = await getPreviewFromContent({
+-            url: response.url,
+-            status: response.status,
+-            headers: response.headers,
+-            data: await readPreviewHtml(response)
 -        });
 +        let info;
 +        // isYouTubeUrl matches on a substring, so a host like notyoutube.com
@@ -497,43 +353,50 @@ index 0f4ff1ce169432faa8b0a7d2e2bca874c1d8092d..24684dd8d1f1796b5d63157ed6ad4a29
 +            info = await getYouTubeLinkPreview(previewLink, opts.fetchOpts);
 +        }
 +        else {
-+            info = await getBoundedLinkPreview(previewLink, opts.fetchOpts);
++            // fetched here rather than by link-preview-js, so that every hop goes through the address check
++            const response = await fetchPreviewResource(previewLink, opts.fetchOpts);
++            info = await getPreviewFromContent({
++                url: response.url,
++                status: response.status,
++                headers: response.headers,
++                data: await readPreviewHtml(response)
++            });
 +        }
          if (info && 'title' in info && info.title) {
              const [image] = info.images;
              const urlInfo = {
 diff --git a/lib/Utils/messages-media.js b/lib/Utils/messages-media.js
-index a3d2fa6bae6af021a4a50b4270584fed08623f34..42b1f21786dd0d7bce3a09af35492a6c44516597 100644
+index bd1532eff352f76c10bb82177ffd68e7098f4081..619756b15ec806c569189fe242e4563ac2d2e185 100644
 --- a/lib/Utils/messages-media.js
 +++ b/lib/Utils/messages-media.js
-@@ -295,10 +295,26 @@ export async function generateThumbnail(file, mediaType, options) {
-     };
- }
+@@ -297,6 +297,18 @@ export async function generateThumbnail(file, mediaType, options) {
+ const MAX_MEDIA_REDIRECTS = 5;
  export const getHttpStream = async (url, options = {}) => {
+     const { isAllowedRedirect } = options;
 +    // A parked TLS stream (headers sent, body never advances, no FIN) otherwise
 +    // hangs this await forever. On the app-state path this runs inside the
 +    // keystore transaction keyed by our own JID, so one stuck download wedges
 +    // every send on the connection with no error, no log and no close -- the
 +    // silent send stall. `timeoutMs` comes from the socket's `options` config,
 +    // so the deadline stays policy-in-app and this patch stays mechanism-only.
-+    // `timeout` first: link previews pass BOTH (messages-send.js builds
-+    // `{ timeout: 3000, ...httpRequestOptions }`), and the tighter one is the
-+    // right budget there -- a thumbnail is worth 3s, not two minutes of the
-+    // caller's send, which would outlive the app-level send deadline and spend a
-+    // stall strike on a keystore that is perfectly healthy. The app-state and
-+    // media paths pass only `timeoutMs`, so they are unaffected.
++    // `timeout` first: callers that pass both want the tighter one, and the
++    // app-state and media paths pass only `timeoutMs`. One signal for every
++    // redirect hop, so the deadline covers the whole download.
 +    const deadlineMs = options.timeout ?? options.timeoutMs;
 +    const signal = options.signal ??
 +        (deadlineMs ? AbortSignal.timeout(deadlineMs) : undefined);
-     const response = await fetch(url.toString(), {
-         dispatcher: options.dispatcher,
-         method: 'GET',
--        headers: options.headers
-+        headers: options.headers,
-+        signal
-     });
-     if (!response.ok) {
-         throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } });
+     let current = new URL(url.toString());
+     const initialOrigin = current.origin;
+     let response;
+@@ -312,7 +324,7 @@ export const getHttpStream = async (url, options = {}) => {
+             dispatcher: options.dispatcher,
+             method: 'GET',
+             headers,
+-            signal: options.signal,
++            signal,
+             redirect: isAllowedRedirect ? 'manual' : 'follow'
+         });
+         const location = response.headers.get('location');
 diff --git a/lib/Utils/messages.js b/lib/Utils/messages.js
 index 247b1f12d912923d4ad032e6572fc76cd958e51b..284bb717c9f34a8580d1d14f1a4014df2e8a9aff 100644
 --- a/lib/Utils/messages.js

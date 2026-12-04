@@ -6,15 +6,22 @@ import type { AddressInfo } from "node:net";
 // this path resolves the real, patched file.
 import { getUrlInfo } from "@whiskeysockets/baileys/lib/Utils/link-preview.js";
 
-// The bug (#413): link-preview-js clears its timer when the headers arrive and
-// then buffers the whole body with response.text(), whatever its type or size.
-// A link to a multi-GB file took the process to 14 GB RSS and the host to OOM.
-// The fetch stub below counts the body bytes the code under test actually
-// read, so the tests measure the download itself, not only the returned value.
+// The bug (#413): link-preview-js cleared its timer when the headers arrived
+// and then buffered the whole body with response.text(), whatever its type or
+// size. A link to a multi-GB file took the process to 14 GB RSS and the host to
+// OOM. Since Baileys 7.0.2 the fetch is upstream's own: it stops reading at
+// 2 MiB and checks every hop's address. These tests keep that bound from
+// regressing on a future bump. The fetch stub below counts the body bytes the
+// code under test actually read, so they measure the download itself.
+//
+// Upstream fetches with node:http, which the stub cannot see, unless a proxy
+// is configured, so every request here goes through `proxyUrl`. The target is
+// a public IP literal: the address check accepts it without a DNS lookup, and
+// the stub routes it to the local server.
 
 const CHUNK = Buffer.alloc(64 * 1024, 0x61);
 const MiB = 1024 * 1024;
-const CAP = 5 * MiB;
+const CAP = 2 * MiB;
 
 let read: Record<string, number> = {};
 
@@ -58,9 +65,9 @@ const html = (title: string) =>
 let server: Server;
 let local: string;
 const originalFetch = globalThis.fetch;
-// link-preview-js refuses loopback and private hosts, so the tests use a public
-// looking origin and route it to the local server here, signal included.
-const base = "https://files.example.com";
+// The address check refuses loopback and private hosts, so the tests use a
+// public origin and route it to the local server here, signal included.
+const base = "https://93.184.215.14";
 const PROXY = "https://proxy.example.com/fetch?url=";
 let proxied: string[] = [];
 
@@ -145,7 +152,7 @@ const settle = async (
   const outcome = await Promise.race([
     getUrlInfo(url, {
       thumbnailWidth: 192,
-      fetchOpts: { timeout, ...extra },
+      fetchOpts: { timeout, proxyUrl: PROXY, ...extra },
     } as never).then(
       (info) => ({ state: "resolved" as const, info }),
       (error: Error) => ({ state: "rejected" as const, error }),
@@ -166,7 +173,7 @@ describe("link preview body limits", () => {
 
   it("routes through the configured proxy and reports the real URL", async () => {
     proxied = [];
-    const result = await settle(`${base}/page`, 300, { proxyUrl: PROXY });
+    const result = await settle(`${base}/page`);
     expect(proxied).toEqual([`${base}/page`]);
     expect(result.state).toBe("resolved");
     if (result.state !== "resolved") return;
@@ -174,22 +181,24 @@ describe("link preview body limits", () => {
     expect(result.info?.["canonical-url"]).toBe(`${base}/page`);
   });
 
-  it("does not download a non-HTML file to preview it", async () => {
+  // Upstream does not look at the content type or the declared length, so
+  // these two read up to the cap. What matters is that they stop there.
+  it("reads no more than the cap of an endless non-HTML file", async () => {
     read = {};
-    const result = await settle(`${base}/backup.zip`);
+    const result = await settle(`${base}/backup.zip`, 2500);
     expect(result.state).toBe("resolved");
     if (result.state !== "resolved") return;
     expect(result.info).toBeUndefined();
-    expect(read["/backup.zip"] ?? 0).toBe(0);
+    expect(read["/backup.zip"] ?? 0).toBeLessThanOrEqual(CAP + MiB);
   });
 
-  it("refuses an HTML response whose declared length is over the cap", async () => {
+  it("reads no more than the cap of an HTML response that declares 8 GiB", async () => {
     read = {};
-    const result = await settle(`${base}/declared-huge.html`);
+    const result = await settle(`${base}/declared-huge.html`, 2500);
     expect(result.state).toBe("resolved");
     if (result.state !== "resolved") return;
     expect(result.info).toBeUndefined();
-    expect(read["/declared-huge.html"] ?? 0).toBe(0);
+    expect(read["/declared-huge.html"] ?? 0).toBeLessThanOrEqual(CAP + MiB);
   });
 
   it("stops reading an HTML body once it passes the cap", async () => {
