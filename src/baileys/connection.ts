@@ -2426,11 +2426,20 @@ export class BaileysConnection {
         // warn, not debug: production typically runs at LOG_LEVEL=warn and
         // the close reason is the one datum that explains a reconnect loop
         // (e.g. the server rejecting every handshake with stream:error 503).
+        // A bare close (428 "Connection Terminated") carries the WebSocket close
+        // code and reason from the patch. The code is what separates our network
+        // (1006, no close frame) from WhatsApp's edge closing cleanly (1000/1001).
+        const wsClose = error?.data as
+          | { wsCode?: number; wsReason?: string }
+          | undefined;
         logger.warn(
-          "[%s] [handleConnectionUpdate] connection closed (statusCode=%s, message=%s), reconnecting (attempt %d)",
+          "[%s] [handleConnectionUpdate] connection closed (statusCode=%s, message=%s%s), reconnecting (attempt %d)",
           this.phoneNumber,
           String(statusCode ?? "unknown"),
           message ?? "",
+          wsClose?.wsCode === undefined
+            ? ""
+            : `, wsCode=${wsClose.wsCode}, wsReason=${wsClose.wsReason ?? ""}`,
           this.reconnectCount + 1,
         );
         await this.handleReconnecting();

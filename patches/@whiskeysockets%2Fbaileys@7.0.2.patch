@@ -130,7 +130,7 @@ index 45c4b07402892d9561431a68f21f176273d5ea3b..f6400f4cd7c28a54318e0c4f4c74ee34
      ws.on('CB:notification', async (node) => {
          await processNode('notification', node, 'handling notification', handleNotification);
 diff --git a/lib/Socket/socket.js b/lib/Socket/socket.js
-index 8a7e81e1d8b59a03608121a9b9207bc4aa0d8a49..c48fe05c4f18a07ca7dc2b3592b1bdb04e74a79a 100644
+index 8a7e81e1d8b59a03608121a9b9207bc4aa0d8a49..e27639e4b95d0794c8ad142b3c70bdfd788a931b 100644
 --- a/lib/Socket/socket.js
 +++ b/lib/Socket/socket.js
 @@ -278,6 +278,9 @@ export const makeSocket = (config) => {
@@ -143,6 +143,21 @@ index 8a7e81e1d8b59a03608121a9b9207bc4aa0d8a49..c48fe05c4f18a07ca7dc2b3592b1bdb0
          logger.error({ err }, `unexpected error in '${msg}'`);
      };
      /** await the next incoming message */
+@@ -723,7 +726,13 @@ export const makeSocket = (config) => {
+         }
+     });
+     ws.on('error', mapWebSocketError(end));
+-    ws.on('close', () => void end(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed })));
++    // Keep the WebSocket close code and reason on the error: 1006 (no close frame) is our
++    // network, 1000/1001 is WhatsApp's edge closing cleanly, anything else a server error.
++    // Without them every bare close reads as the same 428.
++    ws.on('close', (code, reason) => void end(new Boom('Connection Terminated', {
++        statusCode: DisconnectReason.connectionClosed,
++        data: { wsCode: code, wsReason: reason?.toString() || undefined }
++    })));
+     // the server terminated the connection
+     ws.on('CB:xmlstreamend', () => void end(new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed })));
+     // QR gen
 diff --git a/lib/Types/Auth.d.ts b/lib/Types/Auth.d.ts
 index 035bd00ccc3b640daf417dd581add94dccedc7ac..547d7b265dea2ac2d77876aae8514d8f2193fc97 100644
 --- a/lib/Types/Auth.d.ts

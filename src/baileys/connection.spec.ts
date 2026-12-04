@@ -6618,6 +6618,42 @@ describe("BaileysConnection", () => {
       }
     });
 
+    // Issue #415: production runs at warn, and the close code is what tells a
+    // network drop (1006) from WhatsApp closing cleanly (1000/1001).
+    it("logs the WebSocket close code and reason of a bare close", async () => {
+      const warn = spyOn(logger, "warn");
+      try {
+        await connection.connect();
+        const close = closed(DisconnectReason.connectionClosed);
+        Object.assign(close.lastDisconnect.error, {
+          data: { wsCode: 1006, wsReason: "abnormal" },
+        });
+        await replaceSocketWith(close);
+        const line = warn.mock.calls.find((args: unknown[]) =>
+          String(args[0]).includes("connection closed"),
+        );
+        expect(line).toBeDefined();
+        expect(line).toContain(", wsCode=1006, wsReason=abnormal");
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("logs a close without WebSocket details as before", async () => {
+      const warn = spyOn(logger, "warn");
+      try {
+        await connection.connect();
+        await replaceSocketWith(closed(DisconnectReason.connectionClosed));
+        const line = warn.mock.calls.find((args: unknown[]) =>
+          String(args[0]).includes("connection closed"),
+        );
+        expect(line?.[3]).toBe("closed");
+        expect(line?.[4]).toBe("");
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
     it("stops counting open time once the socket closes", async () => {
       await connectOpen();
       jest.advanceTimersByTime(10_000);
