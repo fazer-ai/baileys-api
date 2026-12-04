@@ -93,14 +93,10 @@ async function waitForAck(sent: Node[], id: string) {
 
 // Without an ack the server ends the stream ~50 min later with
 // <stream:error><ack class="status" .../></stream:error>, which Baileys maps
-// to a 500 and reconnects, every 50 minutes (issue #404). We patched this in
-// until Baileys 7.0.2, which handles <status> as a status@broadcast message:
-// decrypted and acked like any other. These tests keep that from regressing.
-describe("<status> stanza ack", () => {
-  // The stanza here carries no <enc>, so upstream answers with error=500 (the
-  // nack for a message it could not handle). A real status has content and
-  // gets the plain ack. Either way the server gets its answer, which is what
-  // keeps the stream up, so only the routing attributes are pinned.
+// to a 500 and reconnects, every 50 minutes (issue #404). Baileys 7.0.2 routes
+// <status> through handleMessage, which answers with a 500 nack or a receipt,
+// never the plain ack, so the patch keeps its own handler.
+describe("<status> stanza ack patch", () => {
   it("acks a live <status> stanza with class=status and the stanza's type", async () => {
     const { sock, sent } = await openSocket();
     const node = {
@@ -115,7 +111,7 @@ describe("<status> stanza ack", () => {
     sock.ws.emit("CB:status", node);
 
     const ack = await waitForAck(sent, node.attrs.id);
-    expect(ack?.attrs).toMatchObject({
+    expect(ack?.attrs).toEqual({
       id: node.attrs.id,
       to: "status@broadcast",
       class: "status",

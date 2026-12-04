@@ -78,6 +78,57 @@ index 311fb3ef977e3f8bd091650e2f484ce57f12e91c..b1d29fdf662b7afb2649ff876f359a3d
          for (const event of events) {
              this.socket?.on(event, (...args) => this.emit(event, ...args));
          }
+diff --git a/lib/Socket/messages-recv.js b/lib/Socket/messages-recv.js
+index 45c4b07402892d9561431a68f21f176273d5ea3b..f6400f4cd7c28a54318e0c4f4c74ee3444880e09 100644
+--- a/lib/Socket/messages-recv.js
++++ b/lib/Socket/messages-recv.js
+@@ -1577,11 +1577,30 @@ export const makeMessagesRecvSocket = (config) => {
+             return exec(node, false).catch(err => onUnexpectedError(err, identifier));
+         }
+     };
++    // WhatsApp delivers <status> stanzas to companions and expects a plain ack for each one.
++    // Without it the server ends the stream about 50 minutes later with
++    // <stream:error><ack class="status" .../></stream:error>, a 500 and a reconnect, every
++    // 50 minutes (WhiskeySockets/Baileys#2858, our #404). Upstream 7.0.2 routes <status>
++    // through handleMessage instead, which answers an ignored status (status@broadcast is
++    // ignored by default) with a 500 nack and a processed one with a receipt, never with
++    // the plain ack. Until either is shown to keep the stream up, keep the ack that did.
++    // buildAckStanza already copies id, from and type, and class is the tag.
++    const handleStatus = async (node) => {
++        try {
++            await sendMessageAck(node);
++        }
++        catch (error) {
++            onUnexpectedError(error, 'acking status stanza');
++        }
++    };
+     const offlineNodeProcessor = makeOfflineNodeProcessor(new Map([
+         ['message', handleMessage],
+         ['call', handleCall],
+         ['receipt', handleReceipt],
+-        ['notification', handleNotification]
++        ['notification', handleNotification],
++        // An offline <status> goes through the queue in order with the other offline nodes;
++        // without this entry it would be dropped as an unknown type and never acked.
++        ['status', handleStatus]
+     ]), {
+         isWsOpen: () => ws.isOpen,
+         onUnexpectedError,
+@@ -1619,11 +1638,10 @@ export const makeMessagesRecvSocket = (config) => {
+     ws.on('CB:receipt', async (node) => {
+         await processNode('receipt', node, 'handling receipt', handleReceipt);
+     });
+-    // WhatsApp delivers contacts' status updates as a <status> stanza shaped like a
+-    // status@broadcast <message>. Until it is acked, the server stops delivering the
+-    // offline backlog and every live message and receipt queued behind it.
++    // Not processNode('message', ...): see handleStatus. Typed 'status', the ignore fast path
++    // in processNode also sends the plain ack, not the nack it sends for messages.
+     ws.on('CB:status', async (node) => {
+-        await processNode('message', node, 'processing status', handleMessage);
++        await processNode('status', node, 'acking status stanza', handleStatus);
+     });
+     ws.on('CB:notification', async (node) => {
+         await processNode('notification', node, 'handling notification', handleNotification);
 diff --git a/lib/Socket/socket.js b/lib/Socket/socket.js
 index 8a7e81e1d8b59a03608121a9b9207bc4aa0d8a49..c48fe05c4f18a07ca7dc2b3592b1bdb04e74a79a 100644
 --- a/lib/Socket/socket.js
@@ -264,10 +315,35 @@ index 24a358326a704e3f95b27ad996d2bc5e8ecfd101..f5a738f2b7d501ece18be53032540b05
                  releaseTxMutexRef(key);
              }
 diff --git a/lib/Utils/link-preview.js b/lib/Utils/link-preview.js
-index d52de41084f273570c9a60f5b266fb17ac425602..48e8459dc3429906de64805df202260e9197976d 100644
+index d52de41084f273570c9a60f5b266fb17ac425602..e1c9edd68cd02e6660efff46aeeee9fce4b7f3c7 100644
 --- a/lib/Utils/link-preview.js
 +++ b/lib/Utils/link-preview.js
-@@ -304,6 +304,65 @@ const readPreviewHtml = async ({ body, headers }) => {
+@@ -257,7 +257,8 @@ const resolveRedirect = (location, current, proxyUrl) => {
+  */
+ const fetchPreviewResource = async (url, fetchOpts, credentialOrigin) => {
+     const headers = toHeaderRecord(fetchOpts.headers);
+-    const signal = fetchOpts.timeout ? AbortSignal.timeout(fetchOpts.timeout) : undefined;
++    // the caller's signal can cancel earlier, but never replaces the timeout
++    const signal = previewSignal(fetchOpts, fetchOpts.timeout);
+     let current = new URL(url);
+     credentialOrigin ?? (credentialOrigin = current.origin);
+     for (let redirects = 0;; redirects++) {
+@@ -283,6 +284,14 @@ const fetchPreviewResource = async (url, fetchOpts, credentialOrigin) => {
+         return response;
+     }
+ };
++const isPreviewableResponse = (headers) => {
++    const contentType = headers['content-type'];
++    const declaredLength = Number(headers['content-length']);
++    if (!/^\s*(text\/html|application\/xhtml\+xml)\s*(;|$)/i.test(contentType)) {
++        return false;
++    }
++    return !(declaredLength > MAX_PREVIEW_HTML_BYTES);
++};
+ const readPreviewHtml = async ({ body, headers }) => {
+     const chunks = [];
+     let length = 0;
+@@ -304,6 +313,65 @@ const readPreviewHtml = async ({ body, headers }) => {
      }
      return decoder.decode(Buffer.concat(chunks).subarray(0, MAX_PREVIEW_HTML_BYTES));
  };
@@ -333,7 +409,7 @@ index d52de41084f273570c9a60f5b266fb17ac425602..48e8459dc3429906de64805df202260e
  /** Fetches an image and generates a thumbnail for it */
  const getCompressedJpegThumbnail = async (url, { thumbnailWidth, fetchOpts }, credentialOrigin) => {
      const { body } = await fetchPreviewResource(url, fetchOpts, credentialOrigin);
-@@ -329,14 +388,23 @@ export const getUrlInfo = async (text, opts = {
+@@ -329,14 +397,29 @@ export const getUrlInfo = async (text, opts = {
          if (!URL.canParse(previewLink)) {
              return undefined;
          }
@@ -355,6 +431,12 @@ index d52de41084f273570c9a60f5b266fb17ac425602..48e8459dc3429906de64805df202260e
 +        else {
 +            // fetched here rather than by link-preview-js, so that every hop goes through the address check
 +            const response = await fetchPreviewResource(previewLink, opts.fetchOpts);
++            // The headers already say whether there is a page to preview. Without this, a link
++            // to a ZIP or a PDF downloads up to MAX_PREVIEW_HTML_BYTES and holds the send for it.
++            if (!isPreviewableResponse(response.headers)) {
++                response.body.destroy();
++                return undefined;
++            }
 +            info = await getPreviewFromContent({
 +                url: response.url,
 +                status: response.status,

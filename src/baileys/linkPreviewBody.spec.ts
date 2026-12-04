@@ -10,9 +10,10 @@ import { getUrlInfo } from "@whiskeysockets/baileys/lib/Utils/link-preview.js";
 // and then buffered the whole body with response.text(), whatever its type or
 // size. A link to a multi-GB file took the process to 14 GB RSS and the host to
 // OOM. Since Baileys 7.0.2 the fetch is upstream's own: it stops reading at
-// 2 MiB and checks every hop's address. These tests keep that bound from
-// regressing on a future bump. The fetch stub below counts the body bytes the
-// code under test actually read, so they measure the download itself.
+// 2 MiB and checks every hop's address. The patch adds the header check, so a
+// response that cannot be a page is never read at all. The fetch stub below
+// counts the body bytes the code under test actually read, so the tests
+// measure the download itself.
 //
 // Upstream fetches with node:http, which the stub cannot see, unless a proxy
 // is configured, so every request here goes through `proxyUrl`. The target is
@@ -181,24 +182,22 @@ describe("link preview body limits", () => {
     expect(result.info?.["canonical-url"]).toBe(`${base}/page`);
   });
 
-  // Upstream does not look at the content type or the declared length, so
-  // these two read up to the cap. What matters is that they stop there.
-  it("reads no more than the cap of an endless non-HTML file", async () => {
+  it("does not download a non-HTML file to preview it", async () => {
     read = {};
-    const result = await settle(`${base}/backup.zip`, 2500);
+    const result = await settle(`${base}/backup.zip`);
     expect(result.state).toBe("resolved");
     if (result.state !== "resolved") return;
     expect(result.info).toBeUndefined();
-    expect(read["/backup.zip"] ?? 0).toBeLessThanOrEqual(CAP + MiB);
+    expect(read["/backup.zip"] ?? 0).toBe(0);
   });
 
-  it("reads no more than the cap of an HTML response that declares 8 GiB", async () => {
+  it("refuses an HTML response whose declared length is over the cap", async () => {
     read = {};
-    const result = await settle(`${base}/declared-huge.html`, 2500);
+    const result = await settle(`${base}/declared-huge.html`);
     expect(result.state).toBe("resolved");
     if (result.state !== "resolved") return;
     expect(result.info).toBeUndefined();
-    expect(read["/declared-huge.html"] ?? 0).toBeLessThanOrEqual(CAP + MiB);
+    expect(read["/declared-huge.html"] ?? 0).toBe(0);
   });
 
   it("stops reading an HTML body once it passes the cap", async () => {
@@ -220,6 +219,16 @@ describe("link preview body limits", () => {
     });
     expect(result.state).not.toBe("hung");
     expect(result.ms).toBeLessThan(1500);
+  });
+
+  it("stops when the caller's signal aborts before the timeout", async () => {
+    const caller = new AbortController();
+    setTimeout(() => caller.abort(), 100);
+    const result = await settle(`${base}/slow.html`, 2500, {
+      signal: caller.signal,
+    });
+    expect(result.state).not.toBe("hung");
+    expect(result.ms).toBeLessThan(1000);
   });
 
   it("applies the timeout to the body, not only to the headers", async () => {
