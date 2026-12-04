@@ -1,3 +1,5 @@
 # escopo: repo github.com/fazer-ai/baileys-api
-# anterior: nenhuma
-patches/@whiskeysockets%2Fbaileys@7.0.0-rc14.patch [email]
+# anterior: 4b104da9147a51c27ed6d23f0dc67f200c2c9d0d389d40a94d6624f763b30564
+bun.lock [email]
+package.json [email]
+patches/@whiskeysockets%2Fbaileys@7.0.2.patch [email]

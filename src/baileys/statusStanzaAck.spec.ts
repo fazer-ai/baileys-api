@@ -93,7 +93,9 @@ async function waitForAck(sent: Node[], id: string) {
 
 // Without an ack the server ends the stream ~50 min later with
 // <stream:error><ack class="status" .../></stream:error>, which Baileys maps
-// to a 500 and reconnects, every 50 minutes (issue #404).
+// to a 500 and reconnects, every 50 minutes (issue #404). Baileys 7.0.2 routes
+// <status> through handleMessage, which answers with a 500 nack or a receipt,
+// never the plain ack, so the patch keeps its own handler.
 describe("<status> stanza ack patch", () => {
   it("acks a live <status> stanza with class=status and the stanza's type", async () => {
     const { sock, sent } = await openSocket();
