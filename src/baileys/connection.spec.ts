@@ -2717,6 +2717,14 @@ describe("BaileysConnection", () => {
   });
 
   describe("send stall watchdog", () => {
+    // The verdict on a stall runs after the send has already been rejected, and
+    // how many turns of the event loop it takes is up to the runtime (Bun 1.5
+    // takes more than 1.4). One turn is not enough for either answer: the effect
+    // is not there yet, and its absence proves nothing.
+    const settle = async () => {
+      for (let i = 0; i < 20; i += 1) await asyncSleep(1);
+    };
+
     const wedge = () =>
       mockSocket.sendMessage.mockImplementation(
         () => new Promise<never>(() => {}),
@@ -3371,7 +3379,7 @@ describe("BaileysConnection", () => {
 
       setSystemTime(new Date(start + 120_000));
       await expect(send()).rejects.toThrow(BaileysSendStalledError);
-      await asyncSleep(0);
+      await settle();
 
       expect(
         fetchCalls.some((call) => call.body.includes("send_stall_detected")),
@@ -3395,7 +3403,7 @@ describe("BaileysConnection", () => {
       await expect(send()).rejects.toThrow(BaileysSendStalledError);
       await expect(send()).rejects.toThrow(BaileysSendStalledError);
       await expect(send()).rejects.toThrow(BaileysSendStalledError);
-      await asyncSleep(0);
+      await settle();
 
       expect(
         fetchCalls.filter((call) => call.body.includes("send_stall_detected"))
@@ -3415,7 +3423,7 @@ describe("BaileysConnection", () => {
       setSystemTime(new Date(start + 120_000));
       fetchCalls.length = 0;
       await expect(send()).rejects.toThrow(OperationTimeoutError);
-      await asyncSleep(0);
+      await settle();
 
       const stall = fetchCalls.find((call) =>
         call.body.includes("send_stall_detected"),
@@ -3450,7 +3458,7 @@ describe("BaileysConnection", () => {
       setSystemTime(new Date(start + 120_000));
       fetchCalls.length = 0;
       await expect(send()).rejects.toThrow(OperationTimeoutError);
-      await asyncSleep(0);
+      await settle();
 
       // Deferred, not decided: no restart, and no "suppressed" webhook that
       // would read as a verdict on this connection.
@@ -3462,7 +3470,7 @@ describe("BaileysConnection", () => {
       // The episode is still open, so the next attempt re-evaluates instead of
       // silently giving up for the life of the socket.
       await expect(send()).rejects.toThrow(BaileysSendStalledError);
-      await asyncSleep(0);
+      await settle();
       expect(restarts.length).toBe(0);
 
       setSystemTime();
@@ -3493,7 +3501,7 @@ describe("BaileysConnection", () => {
       await expect(send()).rejects.toThrow(OperationTimeoutError);
       setSystemTime(new Date(start + 120_000));
       await expect(send()).rejects.toThrow(OperationTimeoutError);
-      await asyncSleep(0);
+      await settle();
 
       expect(restarts.length).toBe(1);
       expect(restarts[0]).toContain("send stall");
@@ -3935,7 +3943,7 @@ describe("BaileysConnection", () => {
         await expect(send()).rejects.toThrow(OperationTimeoutError);
         setSystemTime(new Date(start + 120_000));
         await expect(send()).rejects.toThrow(OperationTimeoutError);
-        await asyncSleep(0);
+        await settle();
 
         // Guards the stub itself: if some other write came first, the fence was
         // never exercised and the rest of this example would prove nothing.
@@ -3978,7 +3986,7 @@ describe("BaileysConnection", () => {
         await expect(send()).rejects.toThrow(OperationTimeoutError);
         setSystemTime(new Date(start + 120_000));
         await expect(send()).rejects.toThrow(OperationTimeoutError);
-        await asyncSleep(0);
+        await settle();
 
         expect(setKeys).toEqual([key]);
         expect(await redis.get(key)).toBe(null);
@@ -4022,7 +4030,7 @@ describe("BaileysConnection", () => {
         await expect(send()).rejects.toThrow(OperationTimeoutError);
         setSystemTime(new Date(start + 120_000));
         await expect(send()).rejects.toThrow(OperationTimeoutError);
-        await asyncSleep(0);
+        await settle();
 
         expect(restarts.length).toBe(1);
         expect(JSON.parse(stringData.get(key) ?? "{}").restarts).toBe(2);
@@ -4073,7 +4081,7 @@ describe("BaileysConnection", () => {
         await expect(send()).rejects.toThrow(OperationTimeoutError);
         setSystemTime(new Date(start + 120_000));
         await expect(send()).rejects.toThrow(OperationTimeoutError);
-        await asyncSleep(0);
+        await settle();
 
         expect(restarts.length).toBe(0);
         // Nothing was announced either: no restart happened, and the episode was
@@ -4145,7 +4153,7 @@ describe("BaileysConnection", () => {
         await expect(send()).rejects.toThrow(OperationTimeoutError);
         setSystemTime(new Date(start + 120_000));
         await expect(send()).rejects.toThrow(OperationTimeoutError);
-        await asyncSleep(0);
+        await settle();
 
         expect(await redis.get(key)).toBe(null);
         expect(restarts.length).toBe(0);
@@ -4185,7 +4193,7 @@ describe("BaileysConnection", () => {
         await expect(send()).rejects.toThrow(OperationTimeoutError);
         setSystemTime(new Date(start + 120_000));
         await expect(send()).rejects.toThrow(OperationTimeoutError);
-        await asyncSleep(0);
+        await settle();
 
         expect(restarts.length).toBe(0);
         // And the backoff goes with the session rather than being restored for
@@ -4242,7 +4250,7 @@ describe("BaileysConnection", () => {
 
       // The abandoned upload lands: the socket was never wedged.
       release?.({ key: { id: "msg-id" } });
-      await asyncSleep(0);
+      await settle();
 
       expect(connection.consecutiveSendTimeouts).toBe(0);
       expect(connection.sendState).toBe("ok");
@@ -4278,7 +4286,7 @@ describe("BaileysConnection", () => {
       await expect(send()).rejects.toThrow(OperationTimeoutError);
       setSystemTime(new Date(start + 120_000));
       await expect(send()).rejects.toThrow(OperationTimeoutError);
-      await asyncSleep(0);
+      await settle();
 
       const first = fetchCalls.filter((call) =>
         call.body.includes("send_stall_detected"),
@@ -4291,7 +4299,7 @@ describe("BaileysConnection", () => {
       // Still inside the advertised window: nothing new to say.
       setSystemTime(new Date(start + 200_000));
       await expect(send()).rejects.toThrow(BaileysSendStalledError);
-      await asyncSleep(0);
+      await settle();
       expect(
         fetchCalls.filter((call) => call.body.includes("send_stall_detected"))
           .length,
@@ -4386,7 +4394,7 @@ describe("BaileysConnection", () => {
       await expect(send()).rejects.toThrow(OperationTimeoutError);
       setSystemTime(new Date(start + 120_000));
       await expect(send()).rejects.toThrow(OperationTimeoutError);
-      await asyncSleep(0);
+      await settle();
 
       expect(
         fetchCalls.filter((call) => call.body.includes("send_stall_detected"))
@@ -4430,7 +4438,7 @@ describe("BaileysConnection", () => {
         await expect(send()).rejects.toThrow(OperationTimeoutError);
         setSystemTime(new Date(start + 120_000));
         await expect(send()).rejects.toThrow(OperationTimeoutError);
-        await asyncSleep(0);
+        await settle();
 
         expect(
           fetchCalls.filter((call) => call.body.includes("send_stall_detected"))
@@ -4475,7 +4483,7 @@ describe("BaileysConnection", () => {
         await expect(send()).rejects.toThrow(OperationTimeoutError);
         setSystemTime(new Date(start + 120_000));
         await expect(send()).rejects.toThrow(OperationTimeoutError);
-        await asyncSleep(0);
+        await settle();
 
         expect(
           fetchCalls.filter((call) => call.body.includes("send_stall_detected"))
@@ -4576,7 +4584,7 @@ describe("BaileysConnection", () => {
       expect(connection.sendState).toBe("stalled");
 
       reject?.(new Error("upload failed"));
-      await asyncSleep(0);
+      await settle();
 
       // ONE slot back, not the whole queue: the rejection proves this operation
       // left, and media upload runs BEFORE the mutex is taken, so it says nothing
@@ -4615,7 +4623,7 @@ describe("BaileysConnection", () => {
           data: { key: "+5511999999999", code: "E_TX_MUTEX_TIMEOUT" },
         }),
       );
-      await asyncSleep(0);
+      await settle();
 
       expect(connection.consecutiveSendTimeouts).toBe(3);
       await expect(send()).rejects.toThrow(BaileysSendStalledError);
