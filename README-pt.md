@@ -1,6 +1,6 @@
 # Baileys API
 
-<a href="https://fazer.ai?utm_source=github&utm_medium=pt&utm_campaign=baileys-api"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/brand/logo-dark.png"><img alt="fazer.ai" src=".github/brand/logo-light.png" height="75"/></picture></a>
+<a href="https://fazer.ai?utm_source=github&utm_medium=pt&utm_campaign=baileys-api"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.png"><img alt="fazer.ai" src="docs/brand/logo-light.png" height="75"/></picture></a>
 
 <a href="https://github.com/WhiskeySockets/Baileys"><img alt="Baileys logo" src="https://raw.githubusercontent.com/WhiskeySockets/Baileys/refs/heads/master/Media/logo.png" height="75"/></a>
 
